@@ -13,10 +13,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import id_move_check as imc  # noqa: E402
+
+# Every git run here (the fixtures' and the checker's own) reads no host or system git configuration: a host
+# core.hooksPath otherwise runs its hooks on each fixture commit, checkout and push (measured 2026-12-03: 1.6 s
+# against 0.06 s per commit and checkout), and a host's signing or safe.directory settings change what git does.
+os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
+os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
 
 A, B, C = "a1" * 32, "b2" * 32, "c3" * 32
 CFG = imc.Config("probe-crate", "Cargo.toml", (), True, ("v{version}",),
@@ -25,6 +32,67 @@ CFG = imc.Config("probe-crate", "Cargo.toml", (), True, ("v{version}",),
 
 def ids(value, previous=()):
     return {"probe_crate::SEMANTICS_ID": None if value is None else {"id": value, "previous": list(previous)}}
+
+
+class GitIsolation(unittest.TestCase):
+    def test_git_reads_no_host_configuration(self):
+        self.assertEqual(os.environ.get("GIT_CONFIG_GLOBAL"), os.devnull)
+        self.assertEqual(os.environ.get("GIT_CONFIG_NOSYSTEM"), "1")
+
+    def test_a_fixture_repository_sees_no_hooks_path(self):
+        d = Path(tempfile.mkdtemp(prefix="id-move-isolation-"))
+        try:
+            subprocess.run(["git", "init", "-q", str(d)], check=True, capture_output=True)
+            r = subprocess.run(["git", "-C", str(d), "config", "--show-origin", "--get", "core.hooksPath"],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+@unittest.skipIf(os.name == "nt", "a shell hook script")
+class OwnCloneRunsNoHooks(unittest.TestCase):
+    """the checker's own throwaway clones run no hooks (a host core.hooksPath ran its gates on each clone and fetch
+    of a real gate run); the user's repositories keep theirs"""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp(prefix="id-move-own-clone-"))
+        hooks, self.mark = self.d / "hooks", self.d / "ran"
+        hooks.mkdir()
+        hook = hooks / "reference-transaction"
+        hook.write_text(f"#!/bin/sh\necho x >> '{self.mark}'\n", encoding="utf-8")
+        hook.chmod(0o755)
+        cfg = self.d / "gitconfig"
+        cfg.write_text(f"[core]\n\thooksPath = {hooks}\n[user]\n\tname = t\n\temail = t@t\n", encoding="utf-8")
+        self.env = {"GIT_CONFIG_GLOBAL": str(cfg)}
+        origin = self.d / "origin"
+        with unittest.mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull}):
+            subprocess.run(["git", "init", "-q", "-b", "main", str(origin)], check=True, capture_output=True)
+            (origin / "f").write_text("1", encoding="utf-8")
+            subprocess.run(["git", "-C", str(origin), "add", "f"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(origin), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c"],
+                           check=True, capture_output=True)
+        self.origin = origin
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def fetch(self, own: bool) -> bool:
+        repo = self.d / ("own" if own else "users")
+        repo.mkdir()
+        with unittest.mock.patch.dict(os.environ, self.env):
+            imc._git_timed(repo, "init", "-q", "--bare", own=own)
+            imc._git_timed(repo, "remote", "add", "origin", str(self.origin), own=own)
+            imc._git_timed(repo, "fetch", "-q", "origin", "+refs/heads/main:refs/remotes/origin/main", own=own)
+        ran = self.mark.exists()
+        if ran:
+            self.mark.unlink()
+        return ran
+
+    def test_an_own_clone_runs_no_hook_and_a_user_repository_keeps_its_hooks(self):
+        self.assertFalse(self.fetch(own=True))
+        # the same fetch without `own` runs the host hook: the fixture's hook is live, so the first assertion counts
+        self.assertTrue(self.fetch(own=False))
 
 
 class Rules(unittest.TestCase):

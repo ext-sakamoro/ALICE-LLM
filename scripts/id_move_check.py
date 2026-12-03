@@ -1127,7 +1127,7 @@ def pin_lockless_git_main(tree: Path, manifest: str, work: Path, as_of: str) -> 
                 if url not in trees:
                     if url not in clones:
                         dst = work / f"git-pin-{len(clones)}"
-                        r = subprocess.run(["git", "clone", "--quiet", "--filter=blob:none", "--no-checkout",
+                        r = subprocess.run(["git", *OWN_CLONE, "clone", "--quiet", "--filter=blob:none", "--no-checkout",
                                             "--single-branch", "--branch", "main", url, str(dst)],
                                            capture_output=True, text=True)
                         if r.returncode != 0:
@@ -1233,16 +1233,22 @@ def materialize_pinned_siblings(tree: Path, real_parent: Path, work: Path,
 
 
 FETCH_TIMEOUT = 300  # seconds for one git command against a sibling's remote (a fetch, or a lazy blob fetch)
+# the checker's own throwaway clones (a git-pin clone, a sibling clone under the work directory, the fetch cache)
+# run no hooks: a host core.hooksPath would otherwise run on each of their clones and fetches. The user's own
+# repositories (the checked repository, a sibling checked out next to it or in the home directory) never get this.
+OWN_CLONE = ("-c", f"core.hooksPath={os.devnull}")
 GIT_BASE_DEFAULT = "https://github.com/ext-sakamoro"
 PRIVATE_FILE = ".github/alice-siblings-private"
 
 
-def _git_timed(repo: Path, *args: str) -> str:
-    """git in `repo`, failing (CheckError) instead of waiting longer than FETCH_TIMEOUT or prompting"""
+def _git_timed(repo: Path, *args: str, own: bool = False) -> str:
+    """git in `repo`, failing (CheckError) instead of waiting longer than FETCH_TIMEOUT or prompting; `own`: a
+    throwaway clone of the checker's, run without hooks (OWN_CLONE)"""
     env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
     try:
-        r = subprocess.run(["git", "-C", str(repo), "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=60",
-                            *args], capture_output=True, text=True, env=env, timeout=FETCH_TIMEOUT)
+        r = subprocess.run(["git", "-C", str(repo), *(OWN_CLONE if own else ()), "-c", "http.lowSpeedLimit=1000",
+                            "-c", "http.lowSpeedTime=60", *args], capture_output=True, text=True, env=env,
+                           timeout=FETCH_TIMEOUT)
     except subprocess.TimeoutExpired:
         raise CheckError(f"git {' '.join(args[:2])} in {repo.name}: no answer within {FETCH_TIMEOUT} s") from None
     if r.returncode != 0:
@@ -1307,10 +1313,11 @@ def _siblings_as_of(root: Path, ref: str, reached: list[str], as_of: str) -> lis
                                  f"{PRIVATE_FILE} lists: its main as of {as_of} cannot be read without its key")
             repo = work / name
             repo.mkdir()
-            _git_timed(repo, "init", "-q", "--bare")
-            _git_timed(repo, "remote", "add", "origin", f"{base_url}/{name}")
+            _git_timed(repo, "init", "-q", "--bare", own=True)
+            _git_timed(repo, "remote", "add", "origin", f"{base_url}/{name}", own=True)
             try:
-                _git_timed(repo, "fetch", "-q", "--filter=blob:none", "origin", "+refs/heads/main:refs/remotes/origin/main")
+                _git_timed(repo, "fetch", "-q", "--filter=blob:none", "origin", "+refs/heads/main:refs/remotes/origin/main",
+                           own=True)
             except CheckError as e:
                 raise CheckError(f"base {ref} predates {SIBLINGS_FILE} and reaches ../{name}, whose main cannot be "
                                  f"fetched from {base_url}/{name} ({e})") from None
@@ -1433,10 +1440,12 @@ def checked_rev_clone(root: Path, source: dict, cache: Path | None = None) -> tu
     `cache` whose origin is the source's url; the rev is fetched from its origin and must be on an
     origin branch; a clone's HEAD and working tree are neither read nor moved"""
     name = Path(urlparse(source["url"]).path).name.removesuffix(".git")
+    own: tuple[str, ...] = ()   # the user's clone next to the repository or at home keeps its hooks
     for clone in (root.resolve().parent / name, Path.home() / name):
         if (clone / ".git").exists():
             break
     else:
+        own = OWN_CLONE   # the checker's own cache clone runs none
         if cache is None:
             raise CheckError(f"{source['url']} rev {source['rev'][:12]}: no clone of {name} next to the "
                              f"repository or in the home directory to read it from")
@@ -1446,16 +1455,16 @@ def checked_rev_clone(root: Path, source: dict, cache: Path | None = None) -> tu
             for args in (["init", "-q", "--bare"], ["remote", "add", "origin", source["url"]],
                          ["config", "remote.origin.promisor", "true"],
                          ["config", "remote.origin.partialclonefilter", "blob:none"]):
-                r = subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True)
+                r = subprocess.run(["git", "-C", str(clone), *own, *args], capture_output=True, text=True)
                 if r.returncode != 0:
                     raise CheckError(f"{source['url']}: preparing a fetch of {name} failed: {r.stderr.strip()[-300:]}")
         # no credential prompt: a url that needs credentials fails here instead of waiting
-        r = subprocess.run(["git", "-C", str(clone), "fetch", "-q", "--filter=blob:none", "origin",
+        r = subprocess.run(["git", "-C", str(clone), *own, "fetch", "-q", "--filter=blob:none", "origin",
                             "+refs/heads/*:refs/remotes/origin/*"], capture_output=True, text=True,
                            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
         if r.returncode != 0:
             raise CheckError(f"{source['url']}: fetching {name} failed: {r.stderr.strip()[-300:]}")
-    subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin"], capture_output=True,
+    subprocess.run(["git", "-C", str(clone), *own, "fetch", "-q", "origin"], capture_output=True,
                    env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
     rev = source["rev"]
     if subprocess.run(["git", "-C", str(clone), "cat-file", "-e", f"{rev}^{{commit}}"],
