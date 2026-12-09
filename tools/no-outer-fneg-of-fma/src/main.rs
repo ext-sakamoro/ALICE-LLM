@@ -1565,7 +1565,7 @@ mod tests {
 
     #[test]
     fn bare_unparenthesised_outer_negation_is_caught() {
-        // the exact form 53 found missed in both LOL and Physics: no parens,
+        // the exact form an earlier scan missed in both LOL and Physics: no parens,
         // method call binds tighter than unary minus, same AST as above.
         let src = "fn f(a: f32, b: f32, c: f32) -> f32 {\n    -a.mul_add(b, c)\n}\n";
         let r = run(&[(SRC, src)], None);
