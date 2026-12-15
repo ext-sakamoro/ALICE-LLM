@@ -5,7 +5,7 @@
 # output (a run that fails for another reason does not count).
 #
 # usage: scripts/gpu_require_selftest.sh <cargo test arguments...>
-set -uo pipefail
+set -euo pipefail
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 if ALICE_LLM_REQUIRE_GPU=1 ALICE_LLM_TEST_FORCE_NO_ADAPTER=1 cargo test "$@" >"$log" 2>&1; then
