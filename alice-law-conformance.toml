@@ -209,6 +209,14 @@ since = ""
 note = "the test job's macOS legs add `-C target-feature=+dotprod` (an integer dot-product instruction, no effect on float results: allowed by the guard's policy). .cargo/config.toml holds target-cpu=native only in comment lines, which the guard blanks. The static scan covers the files of this repository and the dynamic check covers the builds CI runs on ubuntu and macOS (the gpu / server feature sets are built in their own jobs and are not in its three sets); a flag passed by a build outside this repository (a consumer's own RUSTFLAGS) is outside both. YAML is not parsed by the static guard (the actionlint job parses the workflows)"
 reference_repo = "ALICE-DB"
 
+[G15]
+status = "unverified"
+evidence = []
+mutant = ""
+since = ""
+note = "not adopted yet: this repository's CI does not run ALICE-Law's scripts/surface_claims_check.py, and [package.metadata.alice] surfaces is not declared. ALICE-Law's conformance/surface-claims-baseline.toml holds this repository's current findings (readme 2, undeclared 3); adoption declares the surfaces, aligns the README surface table, adds the CI step and lowers those counts to 0"
+reference_repo = "ALICE-Law"
+
 [features.simd]
 guarantee = "outside"
 note = "enables the wide::f32x8 paths (src/matrix.rs:209, src/sparse_attention/simd.rs), which multiply and add in another association order than the scalar code; no test compares the simd build's bits with the default build's, so it is not covered by the identifier (G6) yet."
