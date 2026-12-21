@@ -145,45 +145,64 @@ pub enum ModelArch {
     Hy3,
 }
 
+/// The GGUF metadata key every file states its architecture in.
+pub const ARCH_KEY: &str = "general.architecture";
+
 impl ModelArch {
-    /// Detect architecture from GGUF metadata key `general.architecture`.
-    pub fn from_gguf<'a, G: crate::gguf::GgufSource<'a>>(gguf: &'a G) -> Self {
-        match gguf.meta_str("general.architecture") {
-            Some("mistral") => Self::Mistral,
-            Some("gemma2") => Self::Gemma2,
-            Some("gemma3n") => Self::Gemma3n,
-            Some("gemma4") => Self::Gemma4,
+    /// Detect architecture from the GGUF metadata key [`ARCH_KEY`].
+    ///
+    /// `None` when the file states an architecture this build does not describe, or states none
+    /// at all. The two cases are distinguished by the caller, which can read [`ARCH_KEY`] itself
+    /// ([`Llama3Model::from_gguf`] turns them into [`LoadError::UnknownArch`] and
+    /// [`LoadError::ArchUnstated`]).
+    ///
+    /// Returning an `Option` rather than falling back to [`Self::Llama`] is deliberate: a
+    /// fallback answer is indistinguishable from a correct one at the call site, and reading an
+    /// unknown architecture as Llama produces finite, plausible, wrong logits. The `Option`
+    /// makes the compiler enumerate every caller instead.
+    pub fn from_gguf<'a, G: crate::gguf::GgufSource<'a>>(gguf: &'a G) -> Option<Self> {
+        match gguf.meta_str(ARCH_KEY) {
+            // Llama is a name this build describes, not the answer to
+            // everything else: the arm is explicit so that an unknown name
+            // falls to `None` below instead of here.
+            Some("llama") => Some(Self::Llama),
+            Some("mistral") => Some(Self::Mistral),
+            Some("gemma2") => Some(Self::Gemma2),
+            Some("gemma3n") => Some(Self::Gemma3n),
+            Some("gemma4") => Some(Self::Gemma4),
             Some("qwen3moe" | "qwen3") => {
                 if gguf.meta_u32("qwen3.full_attention_interval").is_some()
                     || gguf.meta_u32("qwen3moe.full_attention_interval").is_some()
                 {
-                    Self::Qwen3_5
+                    Some(Self::Qwen3_5)
                 } else {
-                    Self::Qwen3
+                    Some(Self::Qwen3)
                 }
             }
             // Qwen 3.5 and Qwen 3.6 share the same architecture family
             // (llama.cpp `qwen35.cpp` handles both). GGUF metadata prefix is
             // `qwen35.*` for both versions.
-            Some("qwen35" | "qwen35moe") => Self::Qwen3_5,
-            Some(s) if s.starts_with("qwen") => Self::Qwen2,
+            Some("qwen35" | "qwen35moe") => Some(Self::Qwen3_5),
+            Some(s) if s.starts_with("qwen") => Some(Self::Qwen2),
             // DeepSeek-V2 / V2.5 / V3 / R1 all share the same architecture
             // family in llama.cpp under the `deepseek2` prefix.
-            Some("deepseek2") => Self::DeepSeekV3,
+            Some("deepseek2") => Some(Self::DeepSeekV3),
             // Kimi K3 / Kimi Delta family. Guess of the llama.cpp prefix
             // until the actual convert_hf_to_gguf.py drop for K3 lands;
             // covers `"kimi"`, `"kimi3"`, `"kimideltatt"` variants seen
             // in draft PRs. Refine once the community GGUF conversion
             // finalizes (see docs/KIMI_K3_INTEGRATION.md §X.4.b).
-            Some(s) if s.starts_with("kimi") => Self::KimiK3,
+            Some(s) if s.starts_with("kimi") => Some(Self::KimiK3),
             // Tencent Hy3 (Hunyuan 3). Same "waiting on community
             // convert_hf_to_gguf.py" caveat as Kimi K3 — the prefix in
             // the eventual GGUF conversion is not yet fixed, so match
             // any of the plausible `hunyuan*` / `hy3` variants and
             // refine once the community lands a canonical prefix.
-            Some("hy3" | "hy3moe" | "hunyuan_moe") => Self::Hy3,
-            Some(s) if s.starts_with("hunyuan") => Self::Hy3,
-            _ => Self::Llama,
+            Some("hy3" | "hy3moe" | "hunyuan_moe") => Some(Self::Hy3),
+            Some(s) if s.starts_with("hunyuan") => Some(Self::Hy3),
+            // An architecture this build does not describe, or none stated.
+            // Both are refused by the caller; neither is read as Llama.
+            Some(_) | None => None,
         }
     }
 
@@ -238,9 +257,7 @@ impl ModelArch {
 
     /// Resolve the actual GGUF metadata prefix (some models use versioned keys).
     fn resolve_prefix<'a, G: crate::gguf::GgufSource<'a>>(&self, gguf: &'a G) -> String {
-        let raw = gguf
-            .meta_str("general.architecture")
-            .unwrap_or(self.meta_prefix());
+        let raw = gguf.meta_str(ARCH_KEY).unwrap_or(self.meta_prefix());
         if gguf.meta_u32(&format!("{raw}.embedding_length")).is_some() {
             return raw.to_string();
         }
@@ -832,7 +849,7 @@ mod kimi_k3_gguf_loader_tests {
         // Every write is direct + `n_kv += 1` so the borrow checker
         // does not have to reason about a captured-`&mut n_kv`
         // closure staying alive across the block below.
-        write_kv_str(&mut kv, "general.architecture", "kimi-k3");
+        write_kv_str(&mut kv, crate::llama3::ARCH_KEY, "kimi-k3");
         n_kv += 1;
 
         // Standard hyperparams needed by Llama3Config::from_gguf plus
@@ -955,8 +972,8 @@ mod kimi_k3_gguf_loader_tests {
     fn detects_kimi_k3_arch_from_general_architecture() {
         let bytes = build_synthetic_kimi_k3_gguf();
         let gguf = GgufFile::parse(&bytes).expect("synthetic K3 GGUF must parse");
-        assert_eq!(gguf.meta_str("general.architecture"), Some("kimi-k3"));
-        assert_eq!(ModelArch::from_gguf(&gguf), ModelArch::KimiK3);
+        assert_eq!(gguf.meta_str(crate::llama3::ARCH_KEY), Some("kimi-k3"));
+        assert_eq!(ModelArch::from_gguf(&gguf), Some(ModelArch::KimiK3));
     }
 
     #[test]
@@ -1047,7 +1064,7 @@ mod kimi_k3_gguf_loader_tests {
         write_u32(&mut buf, 3);
         write_u64(&mut buf, 1); // n_tensors
         write_u64(&mut buf, 2); // n_kv
-        write_kv_str(&mut buf, "general.architecture", "kimi-k3");
+        write_kv_str(&mut buf, crate::llama3::ARCH_KEY, "kimi-k3");
         write_kv_u32(&mut buf, "general.alignment", 32);
         write_str(&mut buf, "token_embd.weight");
         write_u32(&mut buf, 1);
@@ -4105,8 +4122,11 @@ impl Llama3Config {
     }
 
     /// Load config from GGUF metadata (auto-detects architecture).
+    ///
+    /// `None` when the architecture is not one this build describes, as well as when a key or
+    /// tensor it needs is missing.
     pub fn from_gguf<'a, G: crate::gguf::GgufSource<'a>>(gguf: &'a G) -> Option<Self> {
-        let arch = ModelArch::from_gguf(gguf);
+        let arch = ModelArch::from_gguf(gguf)?;
         let prefix = arch.resolve_prefix(gguf);
 
         let hidden_dim = gguf.meta_u32(&format!("{prefix}.embedding_length"))? as usize;
@@ -12964,12 +12984,22 @@ struct SparseTernaryLayerWeights {
 }
 
 /// Why [`Llama3Model::from_gguf`] refused a file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Not `Copy`: [`Self::UnknownArch`] carries the architecture string it read, so the refusal
+/// names the file's own type instead of making every caller read the key again.
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoadError {
     /// The architecture is one whose forward pass this model does not carry: Kimi K3 loads
     /// through [`KimiK3Model`], Hy3 has no forward pass yet. Refused before any tensor is read.
     UnsupportedArch(ModelArch),
+    /// The file states an architecture this build does not describe. Refused before any tensor
+    /// is read: reading it as Llama would run a forward pass that drops whatever that
+    /// architecture adds and return logits that are finite, plausible and wrong.
+    UnknownArch(Box<str>),
+    /// The file states no architecture at all (`general.architecture` is absent). A file that
+    /// has not stated its type is not a Llama file; the key is required by the format.
+    ArchUnstated,
     /// The metadata or a tensor the architecture needs is missing or has the wrong shape.
     Malformed,
 }
@@ -12982,6 +13012,12 @@ impl core::fmt::Display for LoadError {
                     f,
                     "architecture {arch:?} has no forward pass in Llama3Model"
                 )
+            }
+            Self::UnknownArch(name) => {
+                write!(f, "architecture {name:?} is not one this build describes")
+            }
+            Self::ArchUnstated => {
+                write!(f, "GGUF metadata has no {ARCH_KEY}")
             }
             Self::Malformed => {
                 f.write_str("GGUF metadata or a required tensor is missing or malformed")
@@ -13135,11 +13171,17 @@ impl<'a> Llama3Model<'a> {
     ///
     /// # Errors
     ///
-    /// [`LoadError::UnsupportedArch`] for Kimi K3 (use [`KimiK3Model`]) and Hy3, decided from
-    /// `general.architecture` before anything else is read; [`LoadError::Malformed`] when the
-    /// metadata or a tensor the architecture needs is missing or has the wrong shape.
+    /// [`LoadError::UnsupportedArch`] for Kimi K3 (use [`KimiK3Model`]) and Hy3,
+    /// [`LoadError::UnknownArch`] for an architecture this build does not describe and
+    /// [`LoadError::ArchUnstated`] when the file states none — all four decided from
+    /// [`ARCH_KEY`] before anything else is read; [`LoadError::Malformed`] when the metadata or
+    /// a tensor the architecture needs is missing or has the wrong shape.
     pub fn from_gguf(gguf: &'a GgufFile<'a>) -> Result<Self, LoadError> {
-        let forward_path = ForwardPath::for_arch(ModelArch::from_gguf(gguf))?;
+        let arch = ModelArch::from_gguf(gguf).ok_or_else(|| match gguf.meta_str(ARCH_KEY) {
+            Some(name) => LoadError::UnknownArch(name.into()),
+            None => LoadError::ArchUnstated,
+        })?;
+        let forward_path = ForwardPath::for_arch(arch)?;
         Self::load(gguf, forward_path).ok_or(LoadError::Malformed)
     }
 
@@ -23945,7 +23987,7 @@ mod a_model_that_produces_nan {
         buf.extend_from_slice(&4u32.to_le_bytes());
         buf.extend_from_slice(&32u32.to_le_bytes());
 
-        string(&mut buf, "general.architecture");
+        string(&mut buf, ARCH_KEY);
         buf.extend_from_slice(&8u32.to_le_bytes());
         string(&mut buf, arch);
 
@@ -24475,6 +24517,85 @@ mod refuses_what_it_cannot_run {
             compared += 1;
         }
         assert_eq!(compared, STANDARD.len(), "compared nothing");
+    }
+
+    /// An architecture string this build does not know is refused at load. Reading it as Llama
+    /// instead runs a forward pass that silently drops whatever that architecture adds (output
+    /// gating, a QK norm, rotary embeddings disabled on some layers, a multiplier on the logits),
+    /// so the logits stay finite and plausible while being wrong. The metadata does not stop it:
+    /// `resolve_prefix` accepts any prefix that carries `{arch}.embedding_length`, and the tensor
+    /// names of such a file can match the llama naming exactly.
+    #[test]
+    fn an_unknown_architecture_is_refused_instead_of_read_as_llama() {
+        let names = ["muse-glimmer", "an-architecture-that-does-not-exist"];
+        let mut compared = 0;
+        for name in names {
+            let bytes = standard_bytes(name, name);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            // keeping the architecture rather than the model leaves both sides printable: an
+            // open hole shows as `Ok(Llama)` in the failure output
+            let loaded = Llama3Model::from_gguf(&gguf).map(|m| m.config.arch);
+            assert_eq!(
+                loaded,
+                Err(LoadError::UnknownArch((*name).into())),
+                "{name}"
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, names.len());
+        assert!(compared > 0, "compared nothing");
+    }
+
+    /// The name every architecture this build describes is stated by. Refusing an unknown name
+    /// is only correct if every known name still resolves, so the two are asserted together: a
+    /// classifier that answers `None` to everything passes the refusal above on its own.
+    const NAMED: [(&str, ModelArch); 11] = [
+        ("llama", ModelArch::Llama),
+        ("mistral", ModelArch::Mistral),
+        ("gemma2", ModelArch::Gemma2),
+        ("gemma3n", ModelArch::Gemma3n),
+        ("gemma4", ModelArch::Gemma4),
+        ("qwen2", ModelArch::Qwen2),
+        ("qwen3", ModelArch::Qwen3),
+        ("qwen35", ModelArch::Qwen3_5),
+        ("deepseek2", ModelArch::DeepSeekV3),
+        ("kimi-k3", ModelArch::KimiK3),
+        ("hy3", ModelArch::Hy3),
+    ];
+
+    #[test]
+    fn every_architecture_this_build_describes_still_resolves_by_name() {
+        let mut compared = 0;
+        for (name, arch) in NAMED {
+            let bytes = gguf_bytes(name, &[], &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            assert_eq!(ModelArch::from_gguf(&gguf), Some(arch), "{name}");
+            compared += 1;
+        }
+        assert_eq!(compared, NAMED.len());
+        assert_eq!(compared, ALL.len(), "a variant has no name in NAMED");
+        assert!(compared > 0, "compared nothing");
+    }
+
+    /// A file that states no architecture at all is not a Llama file: the key is required by the
+    /// format, so an absent key is refused on its own terms rather than defaulted.
+    #[test]
+    fn a_file_that_states_no_architecture_is_refused_as_unstated() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GGUF");
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tensors
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // key/value pairs
+        while !bytes.len().is_multiple_of(32) {
+            bytes.push(0);
+        }
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert_eq!(gguf.meta_str(ARCH_KEY), None, "the fixture states a name");
+        assert_eq!(ModelArch::from_gguf(&gguf), None);
+        assert_eq!(
+            Llama3Model::from_gguf(&gguf).err(),
+            Some(LoadError::ArchUnstated)
+        );
     }
 
     /// Dispatch reads the path fixed at load: writing an unsupported arch into the public

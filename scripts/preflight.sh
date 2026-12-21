@@ -454,7 +454,11 @@ need actionlint "brew install actionlint"
 need cargo-audit "cargo install cargo-audit --locked"
 need cargo-deny "cargo install cargo-deny --locked"
 need cargo-machete "cargo install cargo-machete --locked"
-command -v python >/dev/null 2>&1 || python() { python3 "$@"; }
+# `command -v python` only answers whether the name resolves. A version manager can put a
+# shim on PATH that resolves and then fails ("python: command not found" from the shim itself,
+# exit 127) when no installed version provides the bare name. Ask whether it RUNS, not whether
+# it exists, or the steps below die at the first `python` call with the fallback undefined.
+python -c '' >/dev/null 2>&1 || python() { python3 "$@"; }
 
 step "ci.yml / fmt: Check formatting"
 (

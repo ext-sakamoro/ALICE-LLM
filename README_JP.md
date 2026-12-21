@@ -139,7 +139,7 @@ Speed: 5.9 tok/s (4434 prefill + 1432 decode = 5883 total ms)
 - **GGUF v3 パーサー** — ゼロコピー mmap 重み読み込み
 - **Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_0 / F16 / F32** 量子化（全GGML K-quant型対応）
 - **llama.cpp互換** — Q2_K–Q6_K×Q8_K 整数内積（`ggml_vec_dot_q*_K_q8_K` と一致、±0.03 logits）
-- **マルチアーキテクチャ** — Llama-3/3.1/3.2、Mistral（スライディングウィンドウ）、Gemma-2（ソフトキャッピング）、**Qwen 2 / 2.5（QKV bias）、Qwen 3（per-head QK RMSNorm）、Qwen 3.5 ハイブリッド（DeltaNet linear attention + full attention、Ornith-1.0 等の downstream fine-tune 検証済）、Gemma 3n（Laurel / AltUp / per-layer embedding）、Gemma 4（SWA half head_dim）、MoE（Qwen 3 MoE / Mixtral / Gemma 4 26B_A4B）** — すべて自動検出
+- **マルチアーキテクチャ** — Llama-3/3.1/3.2、Mistral（スライディングウィンドウ）、Gemma-2（ソフトキャッピング）、**Qwen 2 / 2.5（QKV bias）、Qwen 3（per-head QK RMSNorm）、Qwen 3.5 ハイブリッド（DeltaNet linear attention + full attention、Ornith-1.0 等の downstream fine-tune 検証済）、Gemma 3n（Laurel / AltUp / per-layer embedding）、Gemma 4（SWA half head_dim）、MoE（Qwen 3 MoE / Mixtral / Gemma 4 26B_A4B）** — すべて `general.architecture` から自動検出、かつ**それ以外は読まない**: この build が記述しない名前は読み込み時に断り (`LoadError::UnknownArch`)、名前自体が無い file も断る (`LoadError::ArchUnstated`) どちらも Llama として読まない — 未知の arch を Llama として読むと、有限でもっともらしく、かつ誤った logit が返る
 - **DeltaNet CPU forward** — Qwen 3.5 Gated Linear Attention（causal conv1d + gated delta rule + recurrent state）、WGSL GPU shader と bit-for-bit 一致
 - **Tied embeddings** — Llama-3.2-1B/3B の出力射影を量子化 `token_embd.weight` で実行（Q6_K matvec）
 - **BPE トークナイザ** — GGUFメタデータからGPT-2バイトエンコーディング、GGUF `token_type` と SentencePiece byte-fallback 用の named constants
@@ -629,7 +629,7 @@ llama.cpp の `ggml_vec_dot_q4_K_q8_K` と完全一致（logits差 ±0.03 以内
 
 ## マルチアーキテクチャサポート
 
-GGUF の `general.architecture` から自動検出:
+GGUF の `general.architecture` から自動検出 (表に無い名前と、名前が無い file は読み込み時に断る):
 
 | アーキテクチャ | GQA | RoPE θ | スライディングウィンドウ | Logitソフトキャッピング |
 |---|---|---|---|---|

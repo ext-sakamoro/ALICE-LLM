@@ -154,7 +154,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Detecting architecture ===");
     let arch = ModelArch::from_gguf(&gguf);
     println!("arch: {arch:?} in {:?}", alice_llm::diag_clock::elapsed(t1));
-    if arch != ModelArch::KimiK3 {
+    if arch != Some(ModelArch::KimiK3) {
+        // `None` is a file stating an architecture this build does not describe, or none at all
         return Err(format!("expected KimiK3 arch, got {arch:?}").into());
     }
 

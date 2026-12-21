@@ -136,7 +136,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ── Build config + weights + model ──
     let arch = ModelArch::from_gguf(&gguf);
-    if arch != ModelArch::KimiK3 {
+    if arch != Some(ModelArch::KimiK3) {
+        // `None` is a file stating an architecture this build does not describe, or none at all
         return Err(format!("expected KimiK3 arch, got {arch:?}").into());
     }
     let config = Llama3Config::from_gguf(&gguf).ok_or("config from_gguf None")?;

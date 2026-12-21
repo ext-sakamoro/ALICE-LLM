@@ -145,7 +145,7 @@ See `src/lib.rs` for the public API (GGUF parser, tokenizer, model loading, KV c
 - **GGUF v3 parser** — zero-copy mmap weight loading
 - **Q2_K / Q3_K / Q4_K / Q5_K / Q6_K / Q8_0 / F16 / F32** quantization (all GGML K-quant types)
 - **llama.cpp-compatible** — Q2_K–Q6_K×Q8_K integer dot product (matches `ggml_vec_dot_q*_K_q8_K`, ±0.03 logits)
-- **Multi-architecture** — Llama-3/3.1/3.2, Mistral (sliding window), Gemma-2 (softcapping), **Qwen 2 / 2.5 (QKV bias), Qwen 3 (per-head QK RMSNorm), Qwen 3.5 hybrid (DeltaNet linear attention + full attention; downstream fine-tunes like Ornith-1.0 verified), Gemma 3n (Laurel / AltUp / per-layer embedding), Gemma 4 (SWA half head_dim), MoE (Qwen 3 MoE / Mixtral / Gemma 4 26B_A4B)** — all auto-detected
+- **Multi-architecture** — Llama-3/3.1/3.2, Mistral (sliding window), Gemma-2 (softcapping), **Qwen 2 / 2.5 (QKV bias), Qwen 3 (per-head QK RMSNorm), Qwen 3.5 hybrid (DeltaNet linear attention + full attention; downstream fine-tunes like Ornith-1.0 verified), Gemma 3n (Laurel / AltUp / per-layer embedding), Gemma 4 (SWA half head_dim), MoE (Qwen 3 MoE / Mixtral / Gemma 4 26B_A4B)** — all auto-detected from `general.architecture`, and **only** those: a name this build does not describe is refused at load (`LoadError::UnknownArch`), a file stating no name at all is refused too (`LoadError::ArchUnstated`), and neither is read as Llama — reading an unknown architecture as Llama returns logits that are finite, plausible and wrong
 - **DeltaNet CPU forward** — Qwen 3.5 Gated Linear Attention (causal conv1d + gated delta rule + recurrent state), matches the WGSL GPU shader bit-for-bit
 - **Tied embeddings** — Llama-3.2-1B/3B output projection via quantized `token_embd.weight` (Q6_K matvec)
 - **BPE tokenizer** — GPT-2 byte encoding from GGUF metadata, named constants for GGUF `token_type` and SentencePiece byte-fallback
@@ -636,7 +636,7 @@ Exact match with llama.cpp's `ggml_vec_dot_q4_K_q8_K` (logit difference within �
 
 ## Multi-Architecture Support
 
-Auto-detected from GGUF `general.architecture`:
+Auto-detected from GGUF `general.architecture` (a name not in the table, and a file stating no name, are refused at load):
 
 | Architecture | GQA | RoPE θ | Sliding Window | Logit Softcapping |
 |---|---|---|---|---|
