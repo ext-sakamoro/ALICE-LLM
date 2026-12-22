@@ -3904,9 +3904,10 @@ pub struct Llama3Config {
     pub muse_glimmer: Option<MuseGlimmerConfig>,
 }
 
-/// The epsilon the two norms on a Muse Glimmer sub-layer's output use, which the GGUF does not
-/// carry: its only norm epsilon is `layer_norm_rms_epsilon`, and that one belongs to the other
-/// two norms of the layer.
+/// The epsilon of the two norms on a Muse Glimmer sub-layer's output.
+///
+/// The GGUF does not carry it: its only norm epsilon is `layer_norm_rms_epsilon`, and that one
+/// belongs to the other two norms of the layer.
 ///
 /// A constant of the architecture rather than a value that is read, because there is no key to
 /// read it from. A dated script compares it with the number upstream states, so the constant has
@@ -4193,20 +4194,13 @@ mod muse_glimmer_config_reads_what_the_file_states {
         let mut compared = 0;
 
         // absent, an array of numbers where bools belong, and one entry short of a layer
-        let cases: [(&str, Box<dyn Fn(&mut Kv)>); 3] = [
-            ("absent", Box::new(|_: &mut Kv| {})),
-            (
-                "numbers, not bools",
-                Box::new(|kv: &mut Kv| kv.u32_array(KEY, &[1u32; 52])),
-            ),
-            (
-                "51 of 52",
-                Box::new(|kv: &mut Kv| kv.bool_array(KEY, &pattern()[..51])),
-            ),
-        ];
-        for (name, spoil) in cases {
+        for name in ["absent", "numbers, not bools", "51 of 52"] {
             let mut kv = base_kv();
-            spoil(&mut kv);
+            match name {
+                "numbers, not bools" => kv.u32_array(KEY, &[1u32; 52]),
+                "51 of 52" => kv.bool_array(KEY, &pattern()[..51]),
+                _ => {}
+            }
             let bytes = file_from(kv);
             let gguf = GgufFile::parse(&bytes).expect("parse");
             assert!(Llama3Config::from_gguf(&gguf).is_none(), "{name}");
@@ -4221,6 +4215,33 @@ mod muse_glimmer_config_reads_what_the_file_states {
         assert!(Llama3Config::from_gguf(&gguf).is_some(), "the control case");
 
         assert_eq!(compared, 3, "compared nothing");
+    }
+
+    /// A cap that cannot divide is refused. `c·tanh(x/c)` with `c` zero, negative or not a
+    /// number reaches every logit, and a file is the only place such a value can come from.
+    #[test]
+    fn a_cap_that_cannot_divide_is_refused() {
+        const KEY: &str = "muse-glimmer.final_logit_softcapping";
+        let mut compared = 0;
+        for bad in [0.0f32, -20.0, f32::NAN, f32::INFINITY] {
+            let mut kv = base_kv();
+            kv.bool_array("muse-glimmer.attention.sliding_window_pattern", &pattern());
+            kv.f32(KEY, bad);
+            let bytes = file_from(kv);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            assert!(
+                Llama3Config::from_gguf(&gguf).is_none(),
+                "a cap of {bad} was carried into the config"
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 4, "compared nothing");
+
+        // the control: the value the file actually states is read
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("the control case");
+        assert_eq!(c.final_logit_softcap(), Some(20.0));
     }
 
     /// Which layers rotate is derived from the layer pattern, because the file states no rope
@@ -4334,9 +4355,12 @@ mod muse_glimmer_config_reads_what_the_file_states {
     #[test]
     fn the_post_norm_epsilon_is_a_constant_and_differs_from_the_stated_one() {
         assert_eq!(MUSE_GLIMMER_POST_NORM_EPS.to_bits(), 1e-8f32.to_bits());
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("config");
         assert!(
-            MUSE_GLIMMER_POST_NORM_EPS < 1e-5f32,
-            "the two norms share an epsilon"
+            MUSE_GLIMMER_POST_NORM_EPS < c.norm_eps,
+            "the two pairs of norms share an epsilon"
         );
     }
 }
@@ -4869,16 +4893,18 @@ impl Llama3Config {
             {
                 return None;
             }
+            // A cap of zero, a negative one or a non-finite one reaches every logit as `x/c`
+            // inside a tanh, so it is refused rather than carried into the forward pass.
+            if let Some(c) = final_logit_softcap {
+                if !(c.is_finite() && c > 0.0) {
+                    return None;
+                }
+            }
             // The head dimension is load-bearing and is not the quotient of the hidden size by
             // the head count for this architecture. The shared parse falls back to that
             // quotient when the key is absent, which for a file of this architecture is a
             // plausible wrong number rather than an error, so the key is required here.
-            if gguf
-                .meta_u32(&format!("{prefix}.attention.key_length"))
-                .is_none()
-            {
-                return None;
-            }
+            gguf.meta_u32(&format!("{prefix}.attention.key_length"))?;
             // The layer pattern decides which layers run full attention, and those are the
             // layers whose rotary embeddings are off. Nothing else in the file says so: both
             // rope bases it carries are the same non-zero number. So a file of this
@@ -6005,6 +6031,123 @@ fn apply_qk_norm(buf: &mut [f32], weight: &[f32], head_dim: usize, eps: f32) {
         for (i, w) in weight.iter().enumerate() {
             slice[i] = slice[i] * scale * w;
         }
+    }
+}
+
+/// Scale the logits, then soft-cap them, in that order.
+///
+/// Both steps are optional and an architecture may state either, both or neither. The order is
+/// not interchangeable: the cap is `c·tanh(x/c)`, so scaling before it moves where the input
+/// sits on the tanh, while scaling after it also moves the cap itself. Muse Glimmer states both
+/// and applies them in this order.
+///
+/// `cap` must be finite and greater than zero; the callers that pass one read it from a file and
+/// refuse the file otherwise, because `x/0` is not a number and would reach every logit.
+fn scale_then_softcap_logits(logits: &mut [f32], scale: Option<f32>, cap: Option<f32>) {
+    if let Some(s) = scale {
+        for l in logits.iter_mut() {
+            *l *= s;
+        }
+    }
+    if let Some(c) = cap {
+        for l in logits.iter_mut() {
+            *l = c * crate::lawmath::tanh(*l / c);
+        }
+    }
+}
+
+/// What the two steps on the logits do, and that their order is load-bearing.
+#[cfg(test)]
+mod logits_are_scaled_then_capped {
+    use super::scale_then_softcap_logits;
+
+    /// The closed form, with the factor and the cap a real file of one architecture states.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the expected value has to come from somewhere other than the function under \
+                  test: using this crate's own tanh would make the comparison self-certifying, \
+                  so the platform's is deliberate here and the tolerance covers the difference"
+    )]
+    #[test]
+    fn the_closed_form_holds_for_both_steps() {
+        let scale = 0.196_116_13f32;
+        let cap = 20.0f32;
+        let input = [0.0f32, 1.5, -30.0, 400.0, -0.25];
+        let mut got = input;
+        scale_then_softcap_logits(&mut got, Some(scale), Some(cap));
+        let mut compared = 0;
+        for (i, x) in input.iter().enumerate() {
+            let want = f64::from(cap) * (f64::from(*x) * f64::from(scale) / f64::from(cap)).tanh();
+            let tol = 8.0 * f64::from(f32::EPSILON) * f64::from(cap);
+            assert!(
+                (f64::from(got[i]) - want).abs() <= tol,
+                "i{i}: got {} want {want}",
+                got[i]
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, input.len(), "compared nothing");
+    }
+
+    /// Scaling after capping is a different function. Without this, swapping the two steps is
+    /// invisible.
+    #[test]
+    fn the_other_order_gives_other_numbers() {
+        let (scale, cap) = (0.196_116_13f32, 20.0f32);
+        let input = [400.0f32, -30.0, 1.5];
+        let mut this_way = input;
+        scale_then_softcap_logits(&mut this_way, Some(scale), Some(cap));
+        let mut other_way = input;
+        scale_then_softcap_logits(&mut other_way, None, Some(cap));
+        for l in &mut other_way {
+            *l *= scale;
+        }
+        let differing = this_way
+            .iter()
+            .zip(other_way.iter())
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(differing, input.len(), "the two orders agreed somewhere");
+    }
+
+    /// Either step alone, and neither: an architecture that states only one must get only one.
+    #[test]
+    fn each_step_can_stand_alone() {
+        let input = [2.0f32, -400.0];
+
+        let mut only_scale = input;
+        scale_then_softcap_logits(&mut only_scale, Some(0.5), None);
+        assert_eq!(only_scale[0].to_bits(), 1.0f32.to_bits());
+        assert_eq!(only_scale[1].to_bits(), (-200.0f32).to_bits());
+
+        let mut only_cap = input;
+        scale_then_softcap_logits(&mut only_cap, None, Some(20.0));
+        // a small logit is compressed but kept: 20·tanh(2/20) is a little under 2
+        assert!(only_cap[0] < 2.0 && only_cap[0] > 1.99, "{}", only_cap[0]);
+        // a large one lands on the cap exactly, because tanh saturates to one in this precision
+        assert_eq!(only_cap[1].to_bits(), (-20.0f32).to_bits());
+
+        let mut neither = input;
+        scale_then_softcap_logits(&mut neither, None, None);
+        assert_eq!(
+            neither.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            input.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    /// The cap bounds every logit, however large the input: that is what it is for.
+    #[test]
+    fn the_cap_bounds_every_logit() {
+        let cap = 20.0f32;
+        let mut logits = [1e30f32, -1e30, 0.0, 1e-30];
+        scale_then_softcap_logits(&mut logits, Some(1.0), Some(cap));
+        let mut compared = 0;
+        for l in logits {
+            assert!(l.abs() <= cap, "{l} is outside the cap");
+            assert!(l.is_finite(), "{l}");
+            compared += 1;
+        }
+        assert_eq!(compared, 4, "compared nothing");
     }
 }
 
@@ -15540,11 +15683,7 @@ impl<'a> Llama3Model<'a> {
         self.output_proj.matvec(&norm_buf, &mut logits);
 
         // Gemma-2: final logit softcapping
-        if let Some(cap) = c.final_logit_softcap() {
-            for l in &mut logits {
-                *l = cap * crate::lawmath::tanh(*l / cap);
-            }
-        }
+        scale_then_softcap_logits(&mut logits, None, c.final_logit_softcap());
 
         logits
     }
@@ -15573,11 +15712,7 @@ impl<'a> Llama3Model<'a> {
         rms_norm(hidden, &self.output_norm, c.norm_eps, &mut norm_buf);
         let mut logits = vec![0.0f32; c.vocab_size];
         self.output_proj.matvec(&norm_buf, &mut logits);
-        if let Some(cap) = c.final_logit_softcap() {
-            for l in &mut logits {
-                *l = cap * crate::lawmath::tanh(*l / cap);
-            }
-        }
+        scale_then_softcap_logits(&mut logits, None, c.final_logit_softcap());
         logits
     }
 
@@ -15895,11 +16030,7 @@ impl<'a> Llama3Model<'a> {
         self.output_proj.matvec(&norm_buf, &mut logits);
 
         // Final logit softcap (Gemma family)
-        if let Some(cap) = c.final_logit_softcap() {
-            for l in &mut logits {
-                *l = cap * crate::lawmath::tanh(*l / cap);
-            }
-        }
+        scale_then_softcap_logits(&mut logits, None, c.final_logit_softcap());
         logits
     }
 
@@ -16732,11 +16863,7 @@ impl<'a> Llama3Model<'a> {
         self.output_proj.matvec(&norm_buf, &mut logits);
 
         // Final logit softcap (Gemma family).
-        if let Some(cap) = c.final_logit_softcap() {
-            for l in &mut logits {
-                *l = cap * crate::lawmath::tanh(*l / cap);
-            }
-        }
+        scale_then_softcap_logits(&mut logits, None, c.final_logit_softcap());
         logits
     }
 
@@ -18640,11 +18767,7 @@ impl<'a> Llama3Model<'a> {
         let mut logits = vec![0.0f32; c.vocab_size];
         self.output_proj.matvec(&norm_buf, &mut logits);
 
-        if let Some(cap) = c.final_logit_softcap() {
-            for l in &mut logits {
-                *l = cap * crate::lawmath::tanh(*l / cap);
-            }
-        }
+        scale_then_softcap_logits(&mut logits, None, c.final_logit_softcap());
 
         logits
     }
