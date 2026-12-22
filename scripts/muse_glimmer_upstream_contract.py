@@ -247,10 +247,24 @@ def check_configuration(report: Report) -> str:
         "for it, so the constant's only other source is a comment",
     )
     report.compare(
-        "the image token is inside the vocabulary",
-        whole.get("image_token_id", -1) < text.get("vocab_size", 0),
+        "the video token upstream states vs the constant in src/llama3.rs",
+        whole.get("video_token_id", "(absent)"),
+        int(crate_constant("MUSE_GLIMMER_VIDEO_TOKEN_ID")),
+        note="stated next to the image token; refusing one and not the other leaves half the "
+        "hole open, which is what happened before this comparison existed",
+    )
+    for which in ("image_token_id", "video_token_id"):
+        report.compare(
+            f"the {which.split('_')[0]} token is inside the vocabulary",
+            whole.get(which, -1) < text.get("vocab_size", 0),
+            True,
+            note="which is why reading it succeeds and the answer is wrong rather than a panic",
+        )
+    report.compare(
+        "the two tokens are different numbers",
+        whole.get("image_token_id") != whole.get("video_token_id"),
         True,
-        note="which is why reading it succeeds and the answer is wrong rather than a panic",
+        note="one value for both would mean refusing half of what should be refused",
     )
 
     # 4. Numbers this crate reads from the file rather than holding; printed so a rename shows up.

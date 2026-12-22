@@ -3950,12 +3950,33 @@ pub enum MuseGlimmerNorm {
 /// compares it with the number upstream states.
 pub const MUSE_GLIMMER_IMAGE_TOKEN_ID: u32 = 200_092;
 
+/// The token Muse Glimmer puts where a video goes.
+///
+/// The same situation as [`MUSE_GLIMMER_IMAGE_TOKEN_ID`] and a separate number, which is the
+/// reason this exists: refusing one and not the other leaves half the hole open, and the half
+/// left open is the one a caller is less likely to test. Upstream states both at the top of its
+/// configuration, next to each other.
+pub const MUSE_GLIMMER_VIDEO_TOKEN_ID: u32 = 200_091;
+
+/// Every token of this architecture's vocabulary that a text-only build cannot embed.
+///
+/// In ascending order of nothing in particular — the scan reports the earliest **position in the
+/// prompt**, not the first of these to be found, so the order here must not matter.
+const MUSE_GLIMMER_UNSUPPORTED_INPUT_TOKENS: [u32; 2] =
+    [MUSE_GLIMMER_IMAGE_TOKEN_ID, MUSE_GLIMMER_VIDEO_TOKEN_ID];
+
 /// The image token is inside the vocabulary, which is the whole difficulty: a lookup for it
 /// succeeds and returns a row, so the answer is wrong rather than a panic. Checked when this
 /// compiles rather than when a test runs, because both numbers are fixed.
 const _: () = assert!(
-    MUSE_GLIMMER_IMAGE_TOKEN_ID < MUSE_GLIMMER_VOCAB_SIZE,
-    "the image token must be inside the vocabulary it belongs to"
+    MUSE_GLIMMER_IMAGE_TOKEN_ID < MUSE_GLIMMER_VOCAB_SIZE
+        && MUSE_GLIMMER_VIDEO_TOKEN_ID < MUSE_GLIMMER_VOCAB_SIZE,
+    "both tokens must be inside the vocabulary they belong to"
+);
+
+const _: () = assert!(
+    MUSE_GLIMMER_IMAGE_TOKEN_ID != MUSE_GLIMMER_VIDEO_TOKEN_ID,
+    "the two are different tokens; one value for both would refuse half of what it should"
 );
 
 /// The vocabulary a file of this architecture states, as measured in its header.
@@ -5316,18 +5337,25 @@ impl Llama3Config {
         })
     }
 
-    /// A token in the vocabulary that this build cannot turn into an embedding.
+    /// The tokens of the vocabulary that this build cannot turn into an embedding.
     ///
-    /// `None` when every token of the vocabulary stands for itself, which is every architecture
-    /// here but one. For Muse Glimmer it is [`MUSE_GLIMMER_IMAGE_TOKEN_ID`]: the row exists in
-    /// the embedding table, so a lookup succeeds and returns a vector that means nothing without
-    /// the vision half of the pair.
+    /// Empty when every token stands for itself, which is every architecture here but one. Muse
+    /// Glimmer has two — one where an image goes and one where a video goes — and each has a row
+    /// in the embedding table, so a lookup succeeds and returns a vector that means nothing
+    /// without the vision half of the pair.
+    ///
+    /// A slice rather than one token because there **are** two: an accessor shaped for one would
+    /// have made refusing only the image look complete.
     ///
     /// Returned rather than checked here so the refusal happens once, at the boundary where a
     /// prompt becomes tokens, instead of in each of the paths that generate.
     #[must_use]
-    pub fn unsupported_input_token(&self) -> Option<u32> {
-        (self.arch == ModelArch::MuseGlimmer).then_some(MUSE_GLIMMER_IMAGE_TOKEN_ID)
+    pub fn unsupported_input_tokens(&self) -> &'static [u32] {
+        if self.arch == ModelArch::MuseGlimmer {
+            &MUSE_GLIMMER_UNSUPPORTED_INPUT_TOKENS
+        } else {
+            &[]
+        }
     }
 
     /// The factor the logits are multiplied by before the soft cap, when the file states one.
@@ -7003,7 +7031,76 @@ mod the_layers_that_do_not_rotate_are_position_invariant {
 /// The rule that refuses a prompt naming something this build cannot embed.
 #[cfg(test)]
 mod a_prompt_that_names_what_cannot_be_embedded_is_refused {
-    use super::{Llama3Config, Llama3Model, ModelArch, MUSE_GLIMMER_IMAGE_TOKEN_ID};
+    use super::{
+        Llama3Config, Llama3Model, ModelArch, MUSE_GLIMMER_IMAGE_TOKEN_ID,
+        MUSE_GLIMMER_VIDEO_TOKEN_ID,
+    };
+
+    fn both() -> &'static [u32] {
+        Llama3Config {
+            arch: ModelArch::MuseGlimmer,
+            ..Llama3Config::llama3_8b()
+        }
+        .unsupported_input_tokens()
+    }
+
+    /// Both tokens are refused, not just the one that was noticed first.
+    ///
+    /// Upstream states an image token and a video token next to each other. Refusing one and not
+    /// the other leaves half the hole open, and the half left open is the one a caller is less
+    /// likely to try — measured as a real gap in this crate before this test existed.
+    #[test]
+    fn the_image_token_and_the_video_token_are_both_refused() {
+        let listed = both();
+        assert!(
+            listed.contains(&MUSE_GLIMMER_IMAGE_TOKEN_ID)
+                && listed.contains(&MUSE_GLIMMER_VIDEO_TOKEN_ID),
+            "both tokens belong to the list, got {listed:?}"
+        );
+        assert_eq!(
+            listed.len(),
+            2,
+            "exactly these two, so a third needs its own case"
+        );
+        for token in listed {
+            assert_eq!(
+                Llama3Model::first_unsupported(&[1, 2, *token], listed),
+                Some((*token, 2)),
+                "token {token} must be refused on its own"
+            );
+        }
+    }
+
+    /// The position reported is the earliest in the prompt, whichever token sits there.
+    ///
+    /// An implementation that scanned for each listed token in turn would report the image token
+    /// at position 3 for this prompt, because the image token is listed first — while the video
+    /// token is at position 1 and is what a caller has to fix.
+    #[test]
+    fn the_earliest_position_wins_not_the_first_listed_token() {
+        let tokens = [
+            7,
+            MUSE_GLIMMER_VIDEO_TOKEN_ID,
+            8,
+            MUSE_GLIMMER_IMAGE_TOKEN_ID,
+        ];
+        assert_eq!(
+            Llama3Model::first_unsupported(&tokens, both()),
+            Some((MUSE_GLIMMER_VIDEO_TOKEN_ID, 1)),
+            "the earliest place to fix, not the first entry of the list"
+        );
+        // And the other way round, so the answer is not simply "always the video token".
+        let swapped = [
+            7,
+            MUSE_GLIMMER_IMAGE_TOKEN_ID,
+            8,
+            MUSE_GLIMMER_VIDEO_TOKEN_ID,
+        ];
+        assert_eq!(
+            Llama3Model::first_unsupported(&swapped, both()),
+            Some((MUSE_GLIMMER_IMAGE_TOKEN_ID, 1))
+        );
+    }
 
     #[test]
     fn the_first_occurrence_is_reported_with_its_position() {
@@ -7011,22 +7108,21 @@ mod a_prompt_that_names_what_cannot_be_embedded_is_refused {
         // Twice, so an implementation that reports the last one is a different answer.
         let tokens = [7, 1, token, 4, token, 9];
         assert_eq!(
-            Llama3Model::first_unsupported(&tokens, Some(token)),
+            Llama3Model::first_unsupported(&tokens, both()),
             Some((token, 2)),
             "the first occurrence, so a caller can point at the earliest place to fix"
         );
     }
 
     #[test]
-    fn a_prompt_without_it_is_accepted() {
-        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+    fn a_prompt_without_them_is_accepted() {
         assert_eq!(
-            Llama3Model::first_unsupported(&[7, 1, 4, 9], Some(token)),
+            Llama3Model::first_unsupported(&[7, 1, 4, 9], both()),
             None,
             "a prompt of ordinary tokens must not be refused"
         );
         assert_eq!(
-            Llama3Model::first_unsupported(&[], Some(token)),
+            Llama3Model::first_unsupported(&[], both()),
             None,
             "an empty prompt holds nothing to refuse"
         );
@@ -7037,63 +7133,54 @@ mod a_prompt_that_names_what_cannot_be_embedded_is_refused {
     fn the_very_first_token_is_not_skipped() {
         let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
         assert_eq!(
-            Llama3Model::first_unsupported(&[token, 1, 2], Some(token)),
+            Llama3Model::first_unsupported(&[token, 1, 2], both()),
             Some((token, 0)),
             "an implementation that started its scan at one would miss exactly this prompt"
         );
     }
 
-    /// An architecture that names no unsupported token refuses nothing, whatever the prompt holds.
+    /// An architecture that names no token refuses nothing, whatever the prompt holds.
     #[test]
     fn nothing_is_refused_when_the_architecture_names_no_token() {
-        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+        let none: &[u32] = &[];
         assert_eq!(
-            Llama3Model::first_unsupported(&[token, token], None),
+            Llama3Model::first_unsupported(
+                &[MUSE_GLIMMER_IMAGE_TOKEN_ID, MUSE_GLIMMER_VIDEO_TOKEN_ID],
+                none
+            ),
             None,
-            "the same token is an ordinary token for an architecture without a vision half"
+            "the same tokens are ordinary tokens for an architecture without a vision half"
         );
         // Token 0 specifically: it is the beginning-of-sequence of several tokenizers, so an
-        // implementation that read "names no token" as "the token is 0" would refuse nearly every
+        // implementation that read "names nothing" as "the token is 0" would refuse nearly every
         // prompt of nearly every architecture. Measured: without this line that mutation passes.
         assert_eq!(
-            Llama3Model::first_unsupported(&[0, 1, 2], None),
+            Llama3Model::first_unsupported(&[0, 1, 2], none),
             None,
             "token 0 is ordinary, and is the beginning-of-sequence in several tokenizers"
         );
         assert_eq!(
-            Llama3Config::llama3_8b().unsupported_input_token(),
-            None,
-            "and that is the case for this one"
+            Llama3Config::llama3_8b().unsupported_input_tokens(),
+            none,
+            "and that is the case for this architecture"
         );
     }
 
-    /// The token compared is the one the architecture names, not any token that happens to be big.
+    /// The tokens compared are the ones the architecture names, not any token that happens to be
+    /// nearby or large.
     #[test]
-    fn a_different_large_token_is_not_refused() {
-        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
-        for other in [token - 1, token + 1, 202_047] {
+    fn a_neighbouring_token_is_not_refused() {
+        for other in [
+            MUSE_GLIMMER_IMAGE_TOKEN_ID + 1,
+            MUSE_GLIMMER_VIDEO_TOKEN_ID - 1,
+            202_047,
+        ] {
             assert_eq!(
-                Llama3Model::first_unsupported(&[other], Some(token)),
+                Llama3Model::first_unsupported(&[other], both()),
                 None,
-                "{other} is not the token this architecture cannot embed"
+                "{other} is not one of the tokens this architecture cannot embed"
             );
         }
-    }
-
-    /// The architecture that has one, named from the config rather than assumed.
-    #[test]
-    fn the_architecture_supplies_the_token() {
-        let muse = Llama3Config {
-            arch: ModelArch::MuseGlimmer,
-            ..Llama3Config::llama3_8b()
-        };
-        let token = muse
-            .unsupported_input_token()
-            .expect("this architecture names one");
-        assert_eq!(
-            Llama3Model::first_unsupported(&[0, token], muse.unsupported_input_token()),
-            Some((token, 1))
-        );
     }
 }
 
@@ -18186,12 +18273,12 @@ impl<'a> Llama3Model<'a> {
     ///
     /// `None` for `unsupported` means every token of the vocabulary stands for itself, and then no
     /// scan happens at all.
-    fn first_unsupported(tokens: &[u32], unsupported: Option<u32>) -> Option<(u32, usize)> {
-        let unsupported = unsupported?;
+    fn first_unsupported(tokens: &[u32], unsupported: &[u32]) -> Option<(u32, usize)> {
         tokens
             .iter()
-            .position(|&t| t == unsupported)
-            .map(|position| (unsupported, position))
+            .enumerate()
+            .find(|(_, t)| unsupported.contains(t))
+            .map(|(position, &token)| (token, position))
     }
 
     /// The prompt's tokens, with the beginning-of-sequence the tokenizer asks for, refusing a
@@ -18214,7 +18301,7 @@ impl<'a> Llama3Model<'a> {
             tokens.insert(0, tokenizer.bos_id);
         }
         if let Some((token, position)) =
-            Self::first_unsupported(&tokens, self.config.unsupported_input_token())
+            Self::first_unsupported(&tokens, self.config.unsupported_input_tokens())
         {
             return Err(SamplingError::UnsupportedInputToken { token, position });
         }
@@ -26444,21 +26531,22 @@ mod refuses_what_it_cannot_run {
         );
     }
 
-    /// The token a text-only build cannot turn into an embedding.
+    /// The tokens a text-only build cannot turn into an embedding.
     #[test]
-    fn only_this_architecture_has_a_token_it_cannot_embed() {
+    fn only_this_architecture_has_tokens_it_cannot_embed() {
         let muse = Llama3Config {
             arch: ModelArch::MuseGlimmer,
             ..Llama3Config::llama3_8b()
         };
         assert_eq!(
-            muse.unsupported_input_token(),
-            Some(MUSE_GLIMMER_IMAGE_TOKEN_ID),
-            "the image token stands for an embedding the vision half supplies"
+            muse.unsupported_input_tokens(),
+            [MUSE_GLIMMER_IMAGE_TOKEN_ID, MUSE_GLIMMER_VIDEO_TOKEN_ID],
+            "both stand for an embedding the vision half supplies"
         );
-        assert_eq!(
-            Llama3Config::llama3_8b().unsupported_input_token(),
-            None,
+        assert!(
+            Llama3Config::llama3_8b()
+                .unsupported_input_tokens()
+                .is_empty(),
             "every token of this vocabulary stands for itself"
         );
     }
