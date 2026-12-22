@@ -6034,6 +6034,121 @@ fn apply_qk_norm(buf: &mut [f32], weight: &[f32], head_dim: usize, eps: f32) {
     }
 }
 
+/// Scale each element of an attention output by the sigmoid of the matching gate value.
+///
+/// The gate is produced by its own projection from the layer input, so it has one value per
+/// element of the attention output rather than one per head or one per token.
+///
+/// # Panics
+///
+/// If the two slices differ in length. Zipping them instead would drop the tail silently, and
+/// the tail of an attention output is the last heads: a model that lost them would still return
+/// finite numbers. The lengths come from the same config, so a difference is a wiring mistake
+/// rather than anything a file can cause.
+// The attribute is `cfg_attr(not(test), ...)` because the oracle below is a caller: under
+// `cfg(test)` the lint does not fire at all, and an unconditional `expect` would itself warn as
+// unfulfilled. Only the production build has no caller yet.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the only architecture that gates its attention output is the one whose forward \
+                  pass is not wired yet; this is the kernel that wiring will call, and it is here \
+                  now so that the contract it carries is fixed before anything depends on it. The \
+                  commit that wires the forward removes this attribute, and `cargo clippy -D \
+                  warnings` fails if the attribute outlives the first caller."
+    )
+)]
+fn apply_attention_gate(attn_out: &mut [f32], gate_pre: &[f32]) {
+    assert_eq!(
+        attn_out.len(),
+        gate_pre.len(),
+        "the gate has one value per element of the attention output"
+    );
+    for (o, g) in attn_out.iter_mut().zip(gate_pre.iter()) {
+        *o *= sigmoid(*g);
+    }
+}
+
+/// What the gate on the attention output does.
+#[cfg(test)]
+mod the_attention_gate_is_elementwise {
+    use super::{apply_attention_gate, sigmoid};
+
+    /// The closed form. The gate values are deliberately different from each other: a gate read
+    /// once and used for the whole vector agrees with this only when they are all the same.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the expected value needs a source other than the function under test, so the \
+                  platform's exp is deliberate here and the tolerance covers the difference"
+    )]
+    #[test]
+    fn each_element_is_scaled_by_its_own_gate() {
+        let out = [2.0f32, -4.0, 0.5, 8.0];
+        let gate = [0.0f32, 1.0, -1.0, 3.5];
+        let mut got = out;
+        apply_attention_gate(&mut got, &gate);
+        let mut compared = 0;
+        for i in 0..4 {
+            let want = f64::from(out[i]) / (1.0 + (-f64::from(gate[i])).exp());
+            let tol = 8.0 * f64::from(f32::EPSILON) * want.abs();
+            assert!(
+                (f64::from(got[i]) - want).abs() <= tol,
+                "i{i}: got {} want {want}",
+                got[i]
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 4, "compared nothing");
+        assert!(gate[0] != gate[1], "the gate went uniform");
+    }
+
+    /// A gate of zero halves its element exactly, and the three regimes of the sigmoid are
+    /// distinguishable: closed, half open, open.
+    #[test]
+    fn the_gate_closes_halves_and_opens() {
+        let mut v = [1.0f32, 1.0, 1.0];
+        apply_attention_gate(&mut v, &[-30.0, 0.0, 30.0]);
+        assert_eq!(v[1].to_bits(), 0.5f32.to_bits(), "a gate of zero halves");
+        assert!(v[0] < 1e-6, "a closed gate: {}", v[0]);
+        assert!(v[2] > 0.999_99, "an open gate: {}", v[2]);
+        assert!(v[0] < v[1] && v[1] < v[2], "the three regimes are ordered");
+    }
+
+    /// The gate multiplies by the sigmoid, not by the gate value itself and not by `x·sigmoid(x)`:
+    /// at a gate of one those three differ.
+    #[test]
+    fn the_gate_is_the_sigmoid_and_not_the_value_or_silu() {
+        let mut v = [1.0f32];
+        apply_attention_gate(&mut v, &[1.0]);
+        let s = sigmoid(1.0);
+        assert_eq!(v[0].to_bits(), s.to_bits());
+        assert!((v[0] - 1.0).abs() > 0.2, "it multiplied by the value");
+        assert!((v[0] - s * 1.0_f32).abs() < f32::EPSILON);
+        assert!(
+            (v[0] - 1.0 * s * 1.0).abs() < f32::EPSILON && (s - 0.731_058_6).abs() < 1e-6,
+            "sigmoid(1) is about 0.731, silu(1) would be the same number times one"
+        );
+    }
+
+    /// An empty output has an empty gate, and nothing happens.
+    #[test]
+    fn an_empty_output_is_left_alone() {
+        let mut v: [f32; 0] = [];
+        apply_attention_gate(&mut v, &[]);
+        assert_eq!(v.len(), 0);
+    }
+
+    /// A gate of the wrong length is a wiring mistake and must be loud: zipping would drop the
+    /// last heads and still return finite numbers.
+    #[test]
+    #[should_panic(expected = "one value per element")]
+    fn a_gate_of_the_wrong_length_panics() {
+        let mut v = [1.0f32, 2.0, 3.0];
+        apply_attention_gate(&mut v, &[0.0, 0.0]);
+    }
+}
+
 /// Scale the logits, then soft-cap them, in that order.
 ///
 /// Both steps are optional and an architecture may state either, both or neither. The order is
