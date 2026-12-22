@@ -89,6 +89,7 @@ src/gpu.rs	7342	70	f32::cos
 src/gpu.rs	7416	43	f32::max
 src/gpu.rs	9302	78	f32::max
 src/gpu.rs	9305	41	f32::exp
+src/linalg.rs	148	47	f64::exp
 src/llama3.rs	1847	35	f32::exp
 src/llama3.rs	1864	35	f32::exp
 src/llama3.rs	2865	46	f32::exp

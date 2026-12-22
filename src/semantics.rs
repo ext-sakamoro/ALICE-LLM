@@ -15,7 +15,7 @@
 //! # Hex form
 //!
 //! ```text
-//! LLM_SEMANTICS_ID           f42b0df0f18e485736b45ca10caaaa972c58d45d0f0edef7ef9f28477e51e883
+//! LLM_SEMANTICS_ID           98010a9fc41f7d5d11b96b1bd533286c542481b1936b093df33d2b227b5b2d7e
 //! LLM_PLATFORM_SEMANTICS_ID  269ade8fc103bb500c378ba0b10b61f2da534968ffd4c987a818e577aa033fac
 //! ```
 //!
@@ -107,8 +107,8 @@ pub const LLM_SEMANTICS_CHECKED_AT: (&str, &str) = ("6.0.0", "1.98.1");
 /// `scripts/fold_set_check.py` compares this with the calls in the source and
 /// writes it)
 pub const DET_MATH_FUNCTIONS: &[&str] = &[
-    "clamp", "cos", "exp", "ln", "max", "max64", "min", "min64", "powf", "powi", "sin", "sin_cos",
-    "tanh",
+    "clamp", "cos", "erf", "exp", "ln", "max", "max64", "min", "min64", "powf", "powi", "sin",
+    "sin_cos", "tanh",
 ];
 
 /// The identifier of each function of [`DET_MATH_FUNCTIONS`], in that order.
@@ -124,6 +124,10 @@ pub const DET_MATH_PINS: &[(&str, [u8; 32])] = &[
     (
         "cos",
         hex32("f7627941400acabe93c8dca4090eee12f8910fe4c14a8735ad456cef3c48ed7b"),
+    ),
+    (
+        "erf",
+        hex32("0b5b5be2df0b2b7536850e5eba83aa67911f4e0c842886e975e865e803f663cf"),
     ),
     (
         "exp",
@@ -176,7 +180,7 @@ const _: () = alice_det_math::assert_function_pins(DET_MATH_PINS);
 /// Content hash of the Law build's arithmetic: the fold of
 /// [`LLM_SEMANTICS_PINS`] and [`DET_MATH_PINS`]
 pub const LLM_SEMANTICS_ID: [u8; 32] =
-    hex32("f42b0df0f18e485736b45ca10caaaa972c58d45d0f0edef7ef9f28477e51e883");
+    hex32("98010a9fc41f7d5d11b96b1bd533286c542481b1936b093df33d2b227b5b2d7e");
 
 /// The identifier the `platform-math` build reports: SHA-256 of the sentence
 /// "alice-llm platform-math build: the platform libm computes the

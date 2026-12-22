@@ -32,6 +32,10 @@ mod imp {
         alice_det_math::tanh(x)
     }
     #[inline]
+    pub fn erf(x: f32) -> f32 {
+        alice_det_math::erf(x)
+    }
+    #[inline]
     pub fn powf(x: f32, y: f32) -> f32 {
         alice_det_math::powf(x, y)
     }
@@ -70,6 +74,17 @@ mod imp {
     #[inline]
     pub fn tanh(x: f32) -> f32 {
         x.tanh()
+    }
+    /// The error function, which the standard library does not have.
+    ///
+    /// This arm exists to call the platform's libm, and there is no `f32::erf`, so the only way
+    /// to keep the two arms the same shape would be to put an approximation here — and an
+    /// approximation written here would be a second, unpinned definition of the function. The
+    /// deterministic one is used in both builds instead, which costs this arm its reason for
+    /// being faster but keeps it from being quietly different.
+    #[inline]
+    pub fn erf(x: f32) -> f32 {
+        alice_det_math::erf(x)
     }
     #[inline]
     pub fn powf(x: f32, y: f32) -> f32 {
@@ -112,6 +127,17 @@ pub fn ln(x: f32) -> f32 {
 #[must_use]
 pub fn tanh(x: f32) -> f32 {
     imp::tanh(x)
+}
+
+/// The error function
+///
+/// Unlike the others here, this is the deterministic one in **both** builds: the standard library
+/// has no `f32::erf`, so the `platform-math` arm has nothing to call. See that arm for why an
+/// approximation is not written there instead.
+#[inline]
+#[must_use]
+pub fn erf(x: f32) -> f32 {
+    imp::erf(x)
 }
 
 /// `x^y`
