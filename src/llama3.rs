@@ -6811,6 +6811,12 @@ mod the_layers_that_do_not_rotate_are_position_invariant {
     /// them can only come from the pattern.
     fn model_bytes(pattern: &[bool]) -> Vec<u8> {
         assert_eq!(pattern.len(), LAYERS);
+        let (kv, count) = kv_bytes(pattern);
+        gguf_bytes_kv("muse-glimmer", &kv, count, &tensors_of())
+    }
+
+    /// The weights, which do not depend on the pattern: only the metadata does.
+    fn tensors_of() -> Vec<Tensor> {
         let embedding: Vec<f32> = (0..VOCAB * WIDTH)
             .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
             .collect();
@@ -6866,8 +6872,7 @@ mod the_layers_that_do_not_rotate_are_position_invariant {
                 ));
             }
         }
-        let (kv, count) = kv_bytes(pattern);
-        gguf_bytes_kv("muse-glimmer", &kv, count, &tensors)
+        tensors
     }
 
     /// The logits of the token at position 0 and of the token at position 1.
@@ -6888,6 +6893,48 @@ mod the_layers_that_do_not_rotate_are_position_invariant {
             .zip(b.iter())
             .filter(|(x, y)| x.to_bits() != y.to_bits())
             .count()
+    }
+
+    /// The attention of this fixture actually contributes something.
+    ///
+    /// Everything else in this module reasons about a rotation, and a rotation acts only through
+    /// the attention scores — so if the attention contributed nothing, every assertion here would
+    /// hold vacuously. That is not hypothetical: at the shared fixtures' width of 32 the
+    /// activation quantizer produces no blocks and Q, K and V come out exactly zero, which is
+    /// what this module's `WIDTH` exists to avoid.
+    ///
+    /// Measured by removing it: with the attention's output projection set to zero, the attention
+    /// cannot reach the residual stream. If the answer is the same either way, the attention was
+    /// already contributing nothing.
+    #[test]
+    fn the_attention_of_this_fixture_reaches_the_output() {
+        let (_, with_attention) = logits_at_both_positions(&model_bytes(&[true; LAYERS]));
+        let (_, without) = logits_at_both_positions(&model_bytes_without_attention_output());
+        assert!(
+            differ(&with_attention, &without) > 0,
+            "removing the attention's output projection must change the answer, or the attention \
+             was contributing nothing and this module asserts nothing: {with_attention:?} vs \
+             {without:?}"
+        );
+    }
+
+    /// The same model with the attention's output projection zeroed, and nothing else changed.
+    fn model_bytes_without_attention_output() -> Vec<u8> {
+        let mut tensors = tensors_of();
+        let mut replaced = 0;
+        for layer in 0..LAYERS {
+            let name = format!("blk.{layer}.attn_output.weight");
+            let at = tensors
+                .iter()
+                .position(|t| t.0 == name)
+                .unwrap_or_else(|| panic!("no tensor named {name}"));
+            // Every entry zero: the projection passes nothing on to the residual stream.
+            tensors[at] = q8_shifted(&name, WIDTH, 11, 0, 0);
+            replaced += 1;
+        }
+        assert_eq!(replaced, LAYERS, "every layer's projection must be zeroed");
+        let (kv, count) = kv_bytes(&[true; LAYERS]);
+        gguf_bytes_kv("muse-glimmer", &kv, count, &tensors)
     }
 
     /// Nothing but the rotation differs between the two patterns.
