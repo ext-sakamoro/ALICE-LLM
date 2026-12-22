@@ -3915,6 +3915,28 @@ pub struct Llama3Config {
 /// which makes no network calls.
 pub const MUSE_GLIMMER_POST_NORM_EPS: f32 = 1e-8;
 
+/// Which of the four normalisations on a Muse Glimmer layer a value belongs to.
+///
+/// The architecture normalises on both sides of attention and on both sides of the feed-forward
+/// block, and the two on the outputs use a different epsilon from the two on the inputs.
+///
+/// Named rather than indexed because the epsilon is the only thing that tells the four apart at
+/// this level. An index would let a caller ask for the wrong one and get a number back, and the
+/// difference between the two epsilons is small enough (see
+/// `the_sandwich_has_two_epsilons_and_one_of_them_is_not_in_the_file`) that no later stage would
+/// notice. A name that does not exist does not compile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuseGlimmerNorm {
+    /// Before attention.
+    AttnInput,
+    /// On attention's output, before it is added back to the residual.
+    AttnOutput,
+    /// Before the feed-forward block.
+    FfnInput,
+    /// On the feed-forward block's output, before it is added back to the residual.
+    FfnOutput,
+}
+
 /// Muse Glimmer architecture-specific config.
 ///
 /// Built by the loader from the file and read by callers; there is deliberately no `Default`,
@@ -5242,6 +5264,31 @@ impl Llama3Config {
         }
     }
 
+    /// The epsilon of one of the four normalisations on a Muse Glimmer layer.
+    ///
+    /// `None` for every other architecture: the constant below belongs to this one, and a layer
+    /// of another architecture that normalised with it would be quietly wrong rather than
+    /// refused.
+    ///
+    /// The two on the inputs use the epsilon the file states. The two on the outputs use
+    /// [`MUSE_GLIMMER_POST_NORM_EPS`], which **the file does not carry** — this is the only
+    /// number of this architecture that no key supplies, so reading alone cannot produce it and a
+    /// reader that only reads normalises all four with the stated one.
+    ///
+    /// Not a derivation like [`Self::layer_applies_rope`]: nothing in the file hints at it, and
+    /// nothing in the file would contradict it either. What backs it is the dated comparison with
+    /// upstream's configuration, outside this crate.
+    #[must_use]
+    pub fn muse_glimmer_norm_eps(&self, which: MuseGlimmerNorm) -> Option<f32> {
+        if self.arch != ModelArch::MuseGlimmer {
+            return None;
+        }
+        Some(match which {
+            MuseGlimmerNorm::AttnInput | MuseGlimmerNorm::FfnInput => self.norm_eps,
+            MuseGlimmerNorm::AttnOutput | MuseGlimmerNorm::FfnOutput => MUSE_GLIMMER_POST_NORM_EPS,
+        })
+    }
+
     /// Llama-3 8B default config.
     #[must_use]
     pub const fn llama3_8b() -> Self {
@@ -6146,6 +6193,217 @@ mod the_attention_gate_is_elementwise {
     fn a_gate_of_the_wrong_length_panics() {
         let mut v = [1.0f32, 2.0, 3.0];
         apply_attention_gate(&mut v, &[0.0, 0.0]);
+    }
+}
+
+/// The four normalisations on a Muse Glimmer layer, and what the weights in its file already are.
+///
+/// Two claims are fixed here because both are places where following upstream's formula produces
+/// a wrong number from a right-looking file:
+///
+/// 1. The epsilon differs between the inputs and the outputs of the two sub-layers, and the one
+///    for the outputs is in no key of the file.
+/// 2. The weight is applied as it is read. Upstream computes `(1 + w)`, but the converter already
+///    added the one when it wrote the file, so applying upstream's formula to these bytes gives
+///    `2 + w` on 52 × 4 = 208 normalisations.
+#[cfg(test)]
+mod the_sandwich_has_two_epsilons_and_one_of_them_is_not_in_the_file {
+    use super::{rms_norm, Llama3Config, ModelArch, MuseGlimmerNorm, MUSE_GLIMMER_POST_NORM_EPS};
+
+    /// A config of this architecture whose stated epsilon is a number nothing else would produce,
+    /// so a slot that answers with it is answering from the file rather than from a constant.
+    fn muse_config(stated_eps: f32) -> Llama3Config {
+        Llama3Config {
+            arch: ModelArch::MuseGlimmer,
+            norm_eps: stated_eps,
+            ..Llama3Config::llama3_8b()
+        }
+    }
+
+    /// `x · rsqrt(mean(x²) + eps) · w`, computed in f64 and element by element.
+    ///
+    /// Independent of the kernel: it neither calls it nor shares its accumulation. The one thing
+    /// it must not do is add one to the weight, which is the mistake it exists to catch.
+    fn expected(x: &[f32], w: &[f32], eps: f32) -> Vec<f64> {
+        let n = x.len() as f64;
+        let mean = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / n;
+        let scale = 1.0 / (mean + f64::from(eps)).sqrt();
+        x.iter()
+            .zip(w.iter())
+            .map(|(v, g)| f64::from(*v) * scale * f64::from(*g))
+            .collect()
+    }
+
+    /// The relative room left for the kernel's f32 arithmetic.
+    ///
+    /// The kernel rounds the mean to f32, then the sum with the epsilon, the square root, the
+    /// reciprocal and two products: six roundings of at most 2⁻²⁴ each, so 6 × 2⁻²⁴ ≈ 3.6e-7.
+    /// Rounded up to 1e-6, which is still 5 times smaller than the 4.995e-6 that separates the two
+    /// epsilons at the magnitude the test below uses, and some 600,000 times smaller than the
+    /// factor of two that adding one to a weight of one would produce.
+    const F32_ROOM: f64 = 1e-6;
+
+    fn relative_difference(got: f32, want: f64) -> f64 {
+        if want == 0.0 {
+            return f64::from(got).abs();
+        }
+        (f64::from(got) - want).abs() / want.abs()
+    }
+
+    /// The two on the inputs answer with the file's epsilon, the two on the outputs with the
+    /// constant.
+    #[test]
+    fn the_four_slots_answer_with_the_two_epsilons() {
+        let stated = 3.25e-5_f32;
+        let c = muse_config(stated);
+        assert_eq!(
+            c.muse_glimmer_norm_eps(MuseGlimmerNorm::AttnInput),
+            Some(stated),
+            "the normalisation before attention uses the epsilon the file states"
+        );
+        assert_eq!(
+            c.muse_glimmer_norm_eps(MuseGlimmerNorm::FfnInput),
+            Some(stated),
+            "the normalisation before the feed-forward block uses the epsilon the file states"
+        );
+        assert_eq!(
+            c.muse_glimmer_norm_eps(MuseGlimmerNorm::AttnOutput),
+            Some(MUSE_GLIMMER_POST_NORM_EPS),
+            "the normalisation on attention's output uses the constant, not the stated epsilon"
+        );
+        assert_eq!(
+            c.muse_glimmer_norm_eps(MuseGlimmerNorm::FfnOutput),
+            Some(MUSE_GLIMMER_POST_NORM_EPS),
+            "the normalisation on the feed-forward output uses the constant"
+        );
+        assert_ne!(
+            c.muse_glimmer_norm_eps(MuseGlimmerNorm::AttnInput),
+            c.muse_glimmer_norm_eps(MuseGlimmerNorm::AttnOutput),
+            "a layer whose four normalisations all used one epsilon would make this whole \
+             question pointless"
+        );
+    }
+
+    /// Every other architecture gets nothing, so the constant cannot reach a layer it does not
+    /// belong to.
+    #[test]
+    fn no_other_architecture_answers() {
+        let c = Llama3Config::llama3_8b();
+        assert_eq!(
+            c.arch,
+            ModelArch::Llama,
+            "the fixture is the other architecture"
+        );
+        for which in [
+            MuseGlimmerNorm::AttnInput,
+            MuseGlimmerNorm::AttnOutput,
+            MuseGlimmerNorm::FfnInput,
+            MuseGlimmerNorm::FfnOutput,
+        ] {
+            assert_eq!(
+                c.muse_glimmer_norm_eps(which),
+                None,
+                "{which:?} has no answer for an architecture without this sandwich"
+            );
+        }
+    }
+
+    /// Each weight multiplies its own element, exactly once.
+    ///
+    /// The weights are non-uniform and none of them is one, so an implementation that reads the
+    /// first weight as a scalar for the whole vector, that drops the weights, or that adds one to
+    /// them gives a different answer. A uniform weight of one — what the kernel's older test uses
+    /// — tells none of those apart from the right answer.
+    #[test]
+    fn each_weight_multiplies_its_own_element_once() {
+        let x = [0.5f32, -1.5, 2.25, -0.75, 3.5, 1.0];
+        let w = [0.2f32, 0.4, 0.6, 0.8, 1.2, 1.4];
+        for eps in [1e-5f32, MUSE_GLIMMER_POST_NORM_EPS] {
+            let mut out = [0.0f32; 6];
+            rms_norm(&x, &w, eps, &mut out);
+            let want = expected(&x, &w, eps);
+            for i in 0..6 {
+                assert!(
+                    relative_difference(out[i], want[i]) < F32_ROOM,
+                    "element {i} with eps {eps:e}: got {}, expected {}, relative {:e}",
+                    out[i],
+                    want[i],
+                    relative_difference(out[i], want[i])
+                );
+            }
+        }
+    }
+
+    /// Upstream's `(1 + w)` is a different answer on these bytes.
+    ///
+    /// A positive control for the test above: it shows the room left for f32 arithmetic is far
+    /// too small to hide the mistake, so passing that test means the weight is used as read. The
+    /// factor here is `(1 + w) / w`, which for the smallest weight is six.
+    #[test]
+    fn adding_one_to_the_weight_is_a_different_answer() {
+        let x = [0.5f32, -1.5, 2.25, -0.75, 3.5, 1.0];
+        let w = [0.2f32, 0.4, 0.6, 0.8, 1.2, 1.4];
+        let shifted: Vec<f32> = w.iter().map(|g| 1.0 + g).collect();
+        let mut out = [0.0f32; 6];
+        rms_norm(&x, &w, 1e-5, &mut out);
+        let upstream = expected(&x, &shifted, 1e-5);
+        for i in 0..6 {
+            let rel = relative_difference(out[i], upstream[i]);
+            assert!(
+                rel > 100.0 * F32_ROOM,
+                "element {i}: reading the weight as stated and as `1 + w` must differ by much \
+                 more than f32 rounding, got relative {rel:e}"
+            );
+        }
+    }
+
+    /// The choice of epsilon changes the answer where this architecture normalises, and stops
+    /// changing it above that.
+    ///
+    /// Both calls are the same kernel; what is derived independently is how far apart they must
+    /// land. `rsqrt(m + a) / rsqrt(m + b) - 1 = sqrt((m + b) / (m + a)) - 1`, so with the two
+    /// epsilons 1e-5 and 1e-8 the gap is 4.994987e-6 at mean square 1 — about 42 f32 steps — and
+    /// shrinks as 1/m. It falls below one f32 step at mean square 41.9, so at 1024 the two
+    /// epsilons produce identical bits. A test that only used large values would assert nothing.
+    #[test]
+    fn the_epsilon_matters_below_mean_square_42_and_not_above() {
+        let w = [1.0f32; 4];
+
+        // Mean square exactly 1.
+        let small = [1.0f32, -1.0, 1.0, -1.0];
+        let mut with_stated = [0.0f32; 4];
+        let mut with_constant = [0.0f32; 4];
+        rms_norm(&small, &w, 1e-5, &mut with_stated);
+        rms_norm(&small, &w, MUSE_GLIMMER_POST_NORM_EPS, &mut with_constant);
+        let derived = ((1.0f64 + 1e-8) / (1.0f64 + 1e-5)).sqrt() - 1.0;
+        assert!(
+            derived.abs() > 4.9e-6 && derived.abs() < 5.1e-6,
+            "the derivation itself: expected about 4.995e-6, got {derived:e}"
+        );
+        for i in 0..4 {
+            let measured = (f64::from(with_constant[i]) - f64::from(with_stated[i]))
+                / f64::from(with_stated[i]).abs();
+            assert!(
+                (measured.abs() - derived.abs()).abs() < 0.05 * derived.abs(),
+                "element {i}: the two epsilons must differ by the derived {derived:e}, measured \
+                 {measured:e}"
+            );
+        }
+
+        // Mean square exactly 1024, which is past the crossover at 41.9.
+        let large = [32.0f32, -32.0, 32.0, -32.0];
+        let mut large_stated = [0.0f32; 4];
+        let mut large_constant = [0.0f32; 4];
+        rms_norm(&large, &w, 1e-5, &mut large_stated);
+        rms_norm(&large, &w, MUSE_GLIMMER_POST_NORM_EPS, &mut large_constant);
+        for i in 0..4 {
+            assert_eq!(
+                large_stated[i].to_bits(),
+                large_constant[i].to_bits(),
+                "element {i}: above the crossover the epsilon cannot be seen in f32, so a check \
+                 placed here would pass whatever epsilon it was given"
+            );
+        }
     }
 }
 
