@@ -5289,6 +5289,21 @@ impl Llama3Config {
         })
     }
 
+    /// The epsilon of the normalisation this architecture applies to the embedding.
+    ///
+    /// `None` for every other architecture. That is not a claim that the others leave their
+    /// embedding alone — Gemma 2 multiplies it by the square root of the hidden width — only that
+    /// no other architecture here divides it by its own root mean square.
+    ///
+    /// ⚠️ Nothing in a file of this architecture states that this happens. The normalisation
+    /// carries no weight, so there is no tensor to find and no key to read, and a reader that
+    /// implements exactly what the file states leaves it out. See
+    /// [`normalize_embedding_without_weight`].
+    #[must_use]
+    pub fn muse_glimmer_embedding_norm_eps(&self) -> Option<f32> {
+        (self.arch == ModelArch::MuseGlimmer).then_some(self.norm_eps)
+    }
+
     /// Llama-3 8B default config.
     #[must_use]
     pub const fn llama3_8b() -> Self {
@@ -6035,6 +6050,234 @@ fn apply_head_rms_norm_identity(buf: &mut [f32], head_dim: usize, eps: f32) {
         for v in slice.iter_mut() {
             *v *= scale;
         }
+    }
+}
+
+/// Normalise a whole embedding vector by its own root mean square, with no weight.
+///
+/// Muse Glimmer does this to the embedding before the first layer sees it. **Nothing in a file
+/// of this architecture says so**: the normalisation carries no weight, so there is no tensor,
+/// and there is no metadata key for it either. A reader that implements what the file states
+/// skips it, every token is then larger than it should be by the embedding's own root mean
+/// square, and the output is finite and plausible.
+///
+/// Takes the vector and nothing else **on purpose**. The crate already has a per-head version
+/// ([`apply_head_rms_norm_identity`]), and calling that one with a head's width instead of the
+/// hidden width would normalise 52 chunks separately — a different, finite, plausible answer. A
+/// function with no width to pass cannot be given the wrong one.
+///
+/// This is not Gemma's `× sqrt(hidden)`: that one multiplies up and leaves the direction's scale
+/// free, this one divides the vector down to a root mean square of one. `the_embedding_is_normalised`
+/// compares both against the same vector.
+// `cfg_attr(not(test), ...)` because the oracle below is a caller: under `cfg(test)` the lint
+// does not fire, and an unconditional `expect` would itself warn as unfulfilled.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the architecture that normalises its embedding is the one whose forward pass \
+                  is not wired yet; this is the kernel that wiring will call. The commit that \
+                  wires the forward removes this attribute, and `cargo clippy -D warnings` fails \
+                  if the attribute outlives the first caller."
+    )
+)]
+fn normalize_embedding_without_weight(hidden: &mut [f32], eps: f32) {
+    // No branch for an empty slice: the mean would be 0/0 and the factor would be not a number,
+    // but the loop that would apply it has no iterations, so nothing is written. A guard here
+    // would be one whose removal no test could notice.
+    let n = hidden.len();
+    let mut ss = 0.0f64;
+    for &v in hidden.iter() {
+        ss += f64::from(v) * f64::from(v);
+    }
+    let mean = (ss / n as f64) as f32;
+    let scale = 1.0f32 / (mean + eps).sqrt();
+    for v in hidden.iter_mut() {
+        *v *= scale;
+    }
+}
+
+/// What this architecture does to the embedding, and what it does not.
+///
+/// Two ways to get a finite, plausible, wrong answer are fixed here: leaving the normalisation
+/// out (what the file invites), and normalising per head instead of over the whole vector (what
+/// the kernel that was already here invites).
+#[cfg(test)]
+mod the_embedding_is_normalised {
+    use super::{
+        apply_head_rms_norm_identity, normalize_embedding_without_weight, Llama3Config, ModelArch,
+    };
+
+    /// Root mean square, in f64, without going through either kernel.
+    fn rms(v: &[f32]) -> f64 {
+        (v.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>() / v.len() as f64).sqrt()
+    }
+
+    /// A vector whose two halves have very different magnitudes, so normalising the whole and
+    /// normalising each half are far apart.
+    fn lopsided() -> Vec<f32> {
+        let mut v = vec![0.25f32; 8];
+        for x in v.iter_mut().take(4) {
+            *x = 16.0;
+        }
+        v
+    }
+
+    /// Room for f32: the mean is rounded to f32, then the sum with the epsilon, the square root,
+    /// the reciprocal and the product — five roundings of at most 2⁻²⁴, so 3e-7. Rounded to 1e-6,
+    /// which is far below the 0.0077 and the 81.5 that the two controls below measure.
+    const F32_ROOM: f64 = 1e-6;
+
+    /// The result's root mean square is `1 / sqrt(1 + eps / ms)`, which is one only while the
+    /// vector's mean square `ms` stands well above the epsilon.
+    ///
+    /// Dividing by `sqrt(ms + eps)` instead of `sqrt(ms)` is what keeps the kernel finite, and it
+    /// costs exactly this much. Writing the test as "the answer is one" would have been wrong, not
+    /// merely loose: the third fixture here has mean square 1e-4, so with an epsilon of 1e-5 the
+    /// answer is 0.95346, and asserting one against it fails. Both regimes are checked from the
+    /// same closed form rather than from a tolerance wide enough to swallow the difference.
+    #[test]
+    fn the_root_mean_square_lands_where_the_epsilon_puts_it() {
+        let eps = 1e-5_f64;
+        let mut saw_unit = 0;
+        let mut saw_pulled_down = 0;
+        for mut v in [lopsided(), vec![1.0f32, -2.0, 3.0, -4.0], vec![0.01f32; 16]] {
+            let before = rms(&v);
+            assert!(before > 0.0, "the fixture must have something to normalise");
+            let want = 1.0 / (1.0 + eps / (before * before)).sqrt();
+            if (want - 1.0).abs() < 1e-5 {
+                saw_unit += 1;
+            } else {
+                saw_pulled_down += 1;
+            }
+            normalize_embedding_without_weight(&mut v, eps as f32);
+            let after = rms(&v);
+            assert!(
+                (after - want).abs() < 1e-5,
+                "root mean square {before} became {after}, expected {want}"
+            );
+        }
+        assert!(
+            saw_unit > 0 && saw_pulled_down > 0,
+            "the fixtures must cover both regimes, got {saw_unit} at unit and \
+             {saw_pulled_down} pulled down by the epsilon"
+        );
+    }
+
+    /// Only the length changes; the direction does not.
+    ///
+    /// Every element is divided by the same number, so each ratio between elements survives. An
+    /// implementation that normalised per chunk would not keep ratios that cross a chunk border.
+    #[test]
+    fn the_direction_survives() {
+        let before = lopsided();
+        let mut after = before.clone();
+        normalize_embedding_without_weight(&mut after, 1e-5);
+        let factor = f64::from(after[0]) / f64::from(before[0]);
+        for i in 0..before.len() {
+            let got = f64::from(after[i]) / f64::from(before[i]);
+            assert!(
+                (got - factor).abs() < F32_ROOM * factor.abs(),
+                "element {i} was scaled by {got}, element 0 by {factor}"
+            );
+        }
+    }
+
+    /// Normalising the whole vector is not normalising it in chunks.
+    ///
+    /// A positive control for the test above, and the reason this function takes no width: with
+    /// the per-head kernel at half the length, each half comes out with unit root mean square of
+    /// its own, so the halves' 64-to-1 ratio is flattened to 1.
+    #[test]
+    fn per_chunk_normalisation_is_a_different_answer() {
+        let mut whole = lopsided();
+        let mut chunks = lopsided();
+        normalize_embedding_without_weight(&mut whole, 1e-5);
+        apply_head_rms_norm_identity(&mut chunks, 4, 1e-5);
+
+        let gap = (f64::from(whole[0]) - f64::from(chunks[0])).abs();
+        assert!(
+            gap > 100.0 * F32_ROOM,
+            "the two must differ by much more than f32 rounding, got {gap:e}"
+        );
+        // The chunked one loses the ratio between the halves; the whole-vector one keeps it.
+        let ratio_whole = f64::from(whole[0]) / f64::from(whole[7]);
+        let ratio_chunks = f64::from(chunks[0]) / f64::from(chunks[7]);
+        assert!(
+            (ratio_whole - 64.0).abs() < 1e-3,
+            "the whole-vector result keeps the 64-to-1 ratio, got {ratio_whole}"
+        );
+        assert!(
+            (ratio_chunks - 1.0).abs() < 1e-3,
+            "the chunked result flattens it to 1, got {ratio_chunks}"
+        );
+    }
+
+    /// Gemma's `× sqrt(hidden)` is a different transform.
+    ///
+    /// A positive control against the other way of being wrong here: multiplying up by the square
+    /// root of the width leaves the root mean square proportional to what it was, so it is not a
+    /// normalisation at all. With this fixture it lands 81.5 away from one.
+    #[test]
+    fn scaling_up_by_the_square_root_of_the_width_is_not_this() {
+        let mut gemma = lopsided();
+        let scale = (gemma.len() as f32).sqrt();
+        for v in &mut gemma {
+            *v *= scale;
+        }
+        let after = rms(&gemma);
+        assert!(
+            (after - 1.0).abs() > 1.0,
+            "scaling up must not land near unit root mean square, got {after}"
+        );
+    }
+
+    /// An all-zero embedding stays finite.
+    ///
+    /// The epsilon is what keeps the reciprocal of the square root finite, so this is the test
+    /// that would fail if the epsilon were dropped from this kernel.
+    #[test]
+    fn an_all_zero_vector_stays_finite_and_zero() {
+        let mut v = vec![0.0f32; 8];
+        normalize_embedding_without_weight(&mut v, 1e-5);
+        for (i, x) in v.iter().enumerate() {
+            assert!(x.is_finite(), "element {i} is {x}");
+            assert_eq!(*x, 0.0, "element {i} is {x}, expected zero");
+        }
+    }
+
+    /// An empty slice comes back empty, with no panic and nothing written.
+    ///
+    /// The kernel computes a factor of not-a-number for this input (the mean is zero over zero)
+    /// and never applies it, because the loop that would has no iterations. This test is the pin
+    /// for that: it is why the kernel carries no early return for an empty slice, which would be
+    /// a branch no test could tell the removal of.
+    #[test]
+    fn an_empty_vector_comes_back_empty_without_panicking() {
+        let mut v: Vec<f32> = Vec::new();
+        normalize_embedding_without_weight(&mut v, 1e-5);
+        assert!(v.is_empty());
+    }
+
+    /// The epsilon comes from the file, and only this architecture answers.
+    #[test]
+    fn only_this_architecture_normalises_its_embedding() {
+        let stated = 4.5e-5_f32;
+        let muse = Llama3Config {
+            arch: ModelArch::MuseGlimmer,
+            norm_eps: stated,
+            ..Llama3Config::llama3_8b()
+        };
+        assert_eq!(
+            muse.muse_glimmer_embedding_norm_eps(),
+            Some(stated),
+            "the embedding normalisation uses the epsilon the file states"
+        );
+        assert_eq!(
+            Llama3Config::llama3_8b().muse_glimmer_embedding_norm_eps(),
+            None,
+            "no other architecture normalises its embedding this way"
+        );
     }
 }
 
