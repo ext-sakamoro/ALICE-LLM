@@ -4223,6 +4223,45 @@ mod muse_glimmer_config_reads_what_the_file_states {
         assert_eq!(compared, 3, "compared nothing");
     }
 
+    /// The head dimension of this architecture is not the hidden size divided by the head count.
+    /// The shared parse falls back to that quotient when the key is absent, so a file that does
+    /// not state it would otherwise load with a plausible wrong number: 6656 / 32 = 208 where
+    /// the file says 128.
+    #[test]
+    fn a_file_that_does_not_state_the_head_dimension_is_refused() {
+        const KEY: &str = "muse-glimmer.attention.key_length";
+        let mut kv = Kv::new();
+        kv.str(ARCH_KEY, "muse-glimmer");
+        let mut omitted = 0;
+        for (k, v) in REQUIRED_U32 {
+            if k == KEY {
+                omitted += 1;
+            } else {
+                kv.u32(k, v);
+            }
+        }
+        assert_eq!(omitted, 1, "the key this omits is not in the required set");
+        kv.f32("muse-glimmer.logit_scale", 0.196_116_13);
+        kv.bool_array("muse-glimmer.attention.sliding_window_pattern", &pattern());
+        let bytes = file_from(kv);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert!(
+            Llama3Config::from_gguf(&gguf).is_none(),
+            "a file that states no head dimension was read with the fallback"
+        );
+
+        // the control: the same file stating it is read, and the dimension is the stated one
+        let ok = file_from(stated());
+        let gguf = GgufFile::parse(&ok).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("the control case");
+        assert_eq!(c.head_dim, 128);
+        assert_ne!(
+            c.head_dim,
+            c.hidden_dim / c.num_heads,
+            "the fallback agrees with the stated value, so this test proves nothing"
+        );
+    }
+
     /// The epsilon of the two norms on the sub-layer outputs is a constant here, because the
     /// file carries no key for it. Pinning the value keeps a later edit from quietly reusing the
     /// other epsilon for all four norms.
@@ -4761,6 +4800,16 @@ impl Llama3Config {
             if gguf
                 .meta_f32(&format!("{prefix}.qk_scale_factor"))
                 .is_some()
+            {
+                return None;
+            }
+            // The head dimension is load-bearing and is not the quotient of the hidden size by
+            // the head count for this architecture. The shared parse falls back to that
+            // quotient when the key is absent, which for a file of this architecture is a
+            // plausible wrong number rather than an error, so the key is required here.
+            if gguf
+                .meta_u32(&format!("{prefix}.attention.key_length"))
+                .is_none()
             {
                 return None;
             }
