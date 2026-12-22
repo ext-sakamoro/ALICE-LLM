@@ -5505,6 +5505,122 @@ fn apply_qk_norm(buf: &mut [f32], weight: &[f32], head_dim: usize, eps: f32) {
     }
 }
 
+/// The contract [`apply_qk_norm`] carries for every architecture that reads a q/k norm weight
+/// out of a GGUF: **each element is scaled by its own weight, exactly once**, after dividing the
+/// head by its own root mean square.
+///
+/// The weights here are deliberately non-uniform and are not any value a real file carries. A
+/// uniform weight cannot tell three implementations apart — the correct one, one that reads
+/// element 0 and uses it as a scalar for the head, and one that carries a constant of its own —
+/// because all three agree when every element is the same. Some converters fold a scalar of the
+/// architecture into this tensor, so the uniform case is exactly the one a real file presents.
+#[cfg(test)]
+mod qk_norm_applies_each_weight_once {
+    use super::apply_qk_norm;
+
+    /// `1 + i/128` and `0.5`: exact in binary, so the expected values below are exact too.
+    fn ramp(head_dim: usize) -> Vec<f32> {
+        (0..head_dim).map(|i| 1.0 + i as f32 / 128.0).collect()
+    }
+
+    /// One head whose root mean square is exact: squares 4·4 = 16 over 4 elements is a mean of
+    /// 4, so the scale is 1/2 and the expected output needs no tolerance.
+    #[test]
+    fn a_weight_is_applied_per_element_and_the_head_is_divided_by_its_own_rms() {
+        let w = ramp(4);
+        let mut buf = [2.0f32, -2.0, 2.0, -2.0];
+        apply_qk_norm(&mut buf, &w, 4, 0.0);
+        // scale = 1/sqrt(mean(4,4,4,4)) = 1/2, derived here rather than read from the function
+        let expected = [
+            2.0 * 0.5 * w[0],
+            -2.0 * 0.5 * w[1],
+            2.0 * 0.5 * w[2],
+            -2.0 * 0.5 * w[3],
+        ];
+        assert_eq!(
+            buf.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        // and the weights really did differ, or the case above proves nothing
+        assert!(w[0] != w[3], "the fixture went uniform");
+    }
+
+    /// Each head is divided by its own root mean square, and the same weight vector is used for
+    /// every head: a second head of a different magnitude must not change the first.
+    #[test]
+    fn each_head_uses_its_own_rms_and_the_same_weight_vector() {
+        let w = ramp(4);
+        let mut buf = [2.0f32, -2.0, 2.0, -2.0, 8.0, -8.0, 8.0, -8.0];
+        apply_qk_norm(&mut buf, &w, 4, 0.0);
+        let mut compared = 0;
+        for h in 0..2 {
+            // head 0 has rms 2, head 1 has rms 8, so both heads land on ±w[i]
+            for i in 0..4 {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                assert_eq!(
+                    buf[h * 4 + i].to_bits(),
+                    (sign * w[i]).to_bits(),
+                    "h{h} i{i}"
+                );
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 8, "compared nothing");
+    }
+
+    /// The general case with the epsilon the forward passes: the closed form is written out
+    /// here, with a tolerance derived from it rather than chosen.
+    #[test]
+    fn the_closed_form_holds_for_an_arbitrary_head_and_epsilon() {
+        let eps = 1e-5f32;
+        let w = ramp(8);
+        let input: Vec<f32> = (0..8).map(|i| (i as f32) - 3.5).collect();
+        let mut buf = input.clone();
+        apply_qk_norm(&mut buf, &w, 8, eps);
+
+        let mean = input
+            .iter()
+            .map(|v| f64::from(*v) * f64::from(*v))
+            .sum::<f64>()
+            / 8.0;
+        let scale = 1.0 / (mean + f64::from(eps)).sqrt();
+        // a relative tolerance only means something while no expected value is zero
+        assert!(
+            input.iter().all(|v| *v != 0.0),
+            "the fixture has a zero element"
+        );
+        let mut compared = 0;
+        for i in 0..8 {
+            let want = f64::from(input[i]) * scale * f64::from(w[i]);
+            // three roundings (mean, scale, product) at f32, so 4 ulp of the result
+            let tol = 4.0 * f64::from(f32::EPSILON) * want.abs();
+            assert!(
+                (f64::from(buf[i]) - want).abs() <= tol,
+                "i{i}: got {} want {want} tol {tol}",
+                buf[i]
+            );
+            compared += 1;
+        }
+        assert_eq!(compared, 8, "compared nothing");
+    }
+
+    /// A weight of every one leaves a normalised head alone: the weight is a factor, never an
+    /// offset, so no `1 +` may be added inside the kernel.
+    #[test]
+    fn a_weight_of_one_is_the_identity_on_a_normalised_head() {
+        let w = vec![1.0f32; 4];
+        let mut buf = [1.0f32, -1.0, 1.0, -1.0];
+        apply_qk_norm(&mut buf, &w, 4, 0.0);
+        assert_eq!(
+            buf.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            [1.0f32, -1.0, 1.0, -1.0]
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 // ─── RoPE ───────────────────────────────────────────────────────────────────
 
 fn apply_rope(vec: &mut [f32], position: usize, head_dim: usize, theta: f32) {
