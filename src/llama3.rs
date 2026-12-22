@@ -14992,12 +14992,35 @@ pub enum LoadError {
     Malformed,
 }
 
-/// Architecture strings that name a multimodal projector rather than a model.
+/// The kind of projector a file is, when it is one.
 ///
-/// Only the ones measured in an upstream table of projector types are listed. A name is added
-/// here on evidence that it is a projector, not because it resembles one: a name wrongly listed
-/// here would refuse a text model with the wrong reason, which is worse than the generic refusal.
-const PROJECTOR_ARCHS: &[&str] = &["muse-glimmer-1.5"];
+/// ⚠️ **A projector does not state the model's name as its architecture.** Measured on the real
+/// file (`mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, revision `916bf4e6…`, 20 metadata entries):
+///
+/// ```text
+/// general.architecture        = "clip"
+/// general.type               = "mmproj"
+/// clip.vision.projector_type = "muse-glimmer-1.5"
+/// ```
+///
+/// `clip` is what every projector of this format states, whatever model it belongs to, so the
+/// architecture alone cannot name the model — the name lives one key deeper. An earlier version
+/// of this looked for `muse-glimmer-1.5` as the architecture and therefore **matched no real file
+/// at all**; it passed its own test because the fixture stated what the code looked for.
+///
+/// Returns the name to report: the projector type when the file states one, otherwise the
+/// architecture, so a projector of a kind this build has never heard of is still refused as a
+/// projector rather than as an unknown architecture.
+fn projector_kind(gguf: &GgufFile<'_>) -> Option<Box<str>> {
+    if gguf.meta_str(ARCH_KEY)? != "clip" {
+        return None;
+    }
+    Some(
+        gguf.meta_str("clip.vision.projector_type")
+            .unwrap_or("clip")
+            .into(),
+    )
+}
 
 impl core::fmt::Display for LoadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -15180,8 +15203,8 @@ impl<'a> Llama3Model<'a> {
     /// a tensor the architecture needs is missing or has the wrong shape.
     pub fn from_gguf(gguf: &'a GgufFile<'a>) -> Result<Self, LoadError> {
         let arch = ModelArch::from_gguf(gguf).ok_or_else(|| match gguf.meta_str(ARCH_KEY) {
-            Some(name) if PROJECTOR_ARCHS.contains(&name) => {
-                LoadError::VisionProjector(name.into())
+            Some(_) if projector_kind(gguf).is_some() => {
+                LoadError::VisionProjector(projector_kind(gguf).expect("just checked"))
             }
             Some(name) => LoadError::UnknownArch(name.into()),
             None => LoadError::ArchUnstated,
@@ -26486,7 +26509,7 @@ mod a_model_that_produces_nan {
 #[cfg(test)]
 mod refuses_what_it_cannot_run {
     use super::a_model_that_produces_nan::{
-        f32_tensor, gguf_bytes, q8_tensor, Tensor, HIDDEN, SMALL, VOCAB,
+        f32_tensor, gguf_bytes, gguf_bytes_kv, q8_tensor, Tensor, HIDDEN, SMALL, VOCAB,
     };
     use super::*;
     use crate::gguf::GgufFile;
@@ -26541,41 +26564,71 @@ mod refuses_what_it_cannot_run {
 
     /// The vision half of a multimodal pair is refused as a projector, not as an unknown name.
     ///
-    /// The distinction is the point: `muse-glimmer-1.5` is a projector type in an upstream table,
-    /// and the text half of the same model is `muse-glimmer`, which this build reads. Reporting
-    /// the companion file as "an architecture this build does not describe" would send a caller
-    /// looking for support that is already there, under the other name.
+    /// ⚠️ The fixture states the keys **the real file states**, measured from
+    /// `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (revision `916bf4e6…`): the architecture is
+    /// `clip`, the type is `mmproj`, and the model's name is only in `clip.vision.projector_type`.
+    /// The first version of this test built a fixture whose architecture was `muse-glimmer-1.5`
+    /// — what the code of the day looked for — and so it passed while **no real file matched at
+    /// all**. A fixture that restates what the code looks for tests nothing.
     #[test]
     fn the_vision_half_of_a_pair_is_refused_as_a_projector() {
-        let bytes = gguf_bytes("muse-glimmer-1.5", &[], &[]);
+        let bytes = projector_bytes(Some("muse-glimmer-1.5"));
         let gguf = GgufFile::parse(&bytes).expect("parse");
         assert_eq!(
             Llama3Model::from_gguf(&gguf).err(),
             Some(LoadError::VisionProjector("muse-glimmer-1.5".into())),
-            "the projector type is known, and known to be the wrong half"
+            "the file names its kind one key below the architecture"
         );
 
-        // A name that is neither a model nor a listed projector stays generic: the list must not
-        // widen to anything that merely looks like a projector.
+        // A projector of a kind this build has never heard of is still a projector, reported by
+        // the architecture it does state. Refusing it as an unknown architecture would send a
+        // caller looking for text support for a file that holds no text model.
+        let bytes = projector_bytes(None);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert_eq!(
+            Llama3Model::from_gguf(&gguf).err(),
+            Some(LoadError::VisionProjector("clip".into())),
+            "a projector that does not name its kind is still a projector"
+        );
+
+        // Names that are not projectors stay generic. `mmproj` is here on purpose: it is the real
+        // file's `general.type`, and an implementation that looked for it as the *architecture*
+        // would refuse an ordinary file that happened to be called that.
         for name in [
+            "muse-glimmer-1.5",
             "muse-glimmer-2.0",
             "muse-spark",
             "mmproj",
-            "muse-glimmer-1.5-x",
+            "clip-vision",
         ] {
             let bytes = gguf_bytes(name, &[], &[]);
             let gguf = GgufFile::parse(&bytes).expect("parse");
             assert_eq!(
                 Llama3Model::from_gguf(&gguf).err(),
                 Some(LoadError::UnknownArch(name.into())),
-                "{name} is not in the projector list"
+                "{name} is not the architecture a projector states"
             );
         }
-        assert_eq!(
-            PROJECTOR_ARCHS.len(),
-            1,
-            "every listed name needs its own case above"
-        );
+    }
+
+    /// A header shaped like the real projector: `clip` as the architecture, `mmproj` as the type,
+    /// and the kind one key below.
+    fn projector_bytes(kind: Option<&str>) -> Vec<u8> {
+        let mut kv = Vec::new();
+        let mut count = 0u64;
+        let mut put = |kv: &mut Vec<u8>, key: &str, value: &str| {
+            kv.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            kv.extend_from_slice(key.as_bytes());
+            kv.extend_from_slice(&8u32.to_le_bytes()); // string
+            kv.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            kv.extend_from_slice(value.as_bytes());
+            count += 1;
+        };
+        put(&mut kv, "general.type", "mmproj");
+        if let Some(kind) = kind {
+            put(&mut kv, "clip.vision.projector_type", kind);
+        }
+        gguf_bytes_kv("clip", &kv, count, &[])
     }
 
     /// The tokens a text-only build cannot turn into an embedding.
