@@ -4223,6 +4223,72 @@ mod muse_glimmer_config_reads_what_the_file_states {
         assert_eq!(compared, 3, "compared nothing");
     }
 
+    /// Which layers rotate is derived from the layer pattern, because the file states no rope
+    /// base per layer. Both the sides are asserted: the layers that do not rotate are exactly
+    /// the thirteen full-attention ones, and every other layer does rotate — an implementation
+    /// that answered the same thing everywhere would fail one of the two.
+    #[test]
+    fn the_layers_that_do_not_rotate_are_the_full_attention_ones() {
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("config");
+
+        let mut no_rope = Vec::new();
+        let mut rope = 0;
+        for i in 0..c.num_layers {
+            match c.layer_applies_rope(i) {
+                Some(true) => rope += 1,
+                Some(false) => no_rope.push(i),
+                None => panic!("layer {i} of {} has no answer", c.num_layers),
+            }
+        }
+        assert_eq!(no_rope, FULL_ATTENTION_LAYERS.to_vec());
+        assert_eq!(rope, 39, "the sliding layers rotate");
+        assert_eq!(rope + no_rope.len(), c.num_layers, "every layer answered");
+        // past the last layer there is no answer, rather than a default
+        assert_eq!(c.layer_applies_rope(c.num_layers), None);
+    }
+
+    /// The layers that run full attention carry no window, and the sliding ones carry the stated
+    /// one. Before this architecture was listed with the others that read a pattern, every layer
+    /// came back with the window.
+    #[test]
+    fn only_the_sliding_layers_carry_a_window() {
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("config");
+        let mut windowed = 0;
+        for i in 0..c.num_layers {
+            match c.sliding_window_for_layer(i) {
+                Some(w) => {
+                    assert_eq!(w, 2048, "layer {i}");
+                    assert!(!FULL_ATTENTION_LAYERS.contains(&i), "layer {i} runs full");
+                    windowed += 1;
+                }
+                None => assert!(FULL_ATTENTION_LAYERS.contains(&i), "layer {i} slides"),
+            }
+        }
+        assert_eq!(windowed, 39, "every sliding layer and no other");
+    }
+
+    /// The derivation is this architecture's alone: an architecture that rotates every layer
+    /// must keep answering so, or the branch above has leaked.
+    #[test]
+    fn an_architecture_without_a_pattern_rotates_every_layer() {
+        let c = Llama3Config::llama3_8b();
+        let mut compared = 0;
+        for i in 0..c.num_layers {
+            assert_eq!(c.layer_applies_rope(i), Some(true), "layer {i}");
+            compared += 1;
+        }
+        assert_eq!(compared, c.num_layers);
+        assert!(compared > 0, "compared nothing");
+        // and past the last layer there is no answer here either: an architecture with no
+        // pattern has no length of its own to stop at, so the bound has to be the layer count
+        assert_eq!(c.layer_applies_rope(c.num_layers), None);
+        assert_eq!(c.layer_applies_rope(usize::MAX), None);
+    }
+
     /// The head dimension of this architecture is not the hidden size divided by the head count.
     /// The shared parse falls back to that quotient when the key is absent, so a file that does
     /// not state it would otherwise load with a plausible wrong number: 6656 / 32 = 208 where
@@ -5112,7 +5178,7 @@ impl Llama3Config {
                     None
                 }
             }
-            ModelArch::Gemma3n | ModelArch::Gemma4 => {
+            ModelArch::Gemma3n | ModelArch::Gemma4 | ModelArch::MuseGlimmer => {
                 if let Some(pattern) = self.sliding_window_pattern().as_ref() {
                     if pattern.get(i).copied().unwrap_or(false) {
                         self.sliding_window()
@@ -5124,6 +5190,29 @@ impl Llama3Config {
                 }
             }
             _ => self.sliding_window(),
+        }
+    }
+
+    /// Whether layer `i` applies rotary embeddings.
+    ///
+    /// `None` when the question cannot be answered for this file: `i` is past the last layer, or
+    /// the architecture answers from a per-layer pattern the file did not state.
+    ///
+    /// ⚠️ For Muse Glimmer this is a **derivation**, not something the file states. The file
+    /// carries two rope bases and **both are the same non-zero number**, so read literally it
+    /// claims every layer rotates, which is not this model. Upstream states a rope base per
+    /// layer and gives zero on the layers that run full attention, and those layers are the ones
+    /// the layer pattern marks as not sliding — three index sets that agree today. Nothing in
+    /// the file guarantees they keep agreeing, so the check that backs this derivation is the
+    /// one on the forward pass: a layer this answers `false` for must produce the same bits at
+    /// every position, and a layer it answers `true` for must not.
+    pub fn layer_applies_rope(&self, i: usize) -> Option<bool> {
+        if i >= self.num_layers {
+            return None;
+        }
+        match self.arch {
+            ModelArch::MuseGlimmer => self.sliding_window_pattern()?.get(i).copied(),
+            _ => Some(true),
         }
     }
 
