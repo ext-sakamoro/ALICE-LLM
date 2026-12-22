@@ -3900,6 +3900,340 @@ pub struct Llama3Config {
     /// Kimi K3 / Kimi Delta Attention augmentations. Skeleton only until
     /// the 2026-07-27 open weight release; see docs/KIMI_K3_INTEGRATION.md.
     pub kimi_delta: Option<KimiDeltaConfig>,
+    /// Muse Glimmer augmentations (the factor on the logits).
+    pub muse_glimmer: Option<MuseGlimmerConfig>,
+}
+
+/// The epsilon the two norms on a Muse Glimmer sub-layer's output use, which the GGUF does not
+/// carry: its only norm epsilon is `layer_norm_rms_epsilon`, and that one belongs to the other
+/// two norms of the layer.
+///
+/// A constant of the architecture rather than a value that is read, because there is no key to
+/// read it from. A dated script compares it with the number upstream states, so the constant has
+/// a source a machine checks instead of a comment that rots; the comparison is not in this crate,
+/// which makes no network calls.
+pub const MUSE_GLIMMER_POST_NORM_EPS: f32 = 1e-8;
+
+/// Muse Glimmer architecture-specific config.
+///
+/// Built by the loader from the file and read by callers; there is deliberately no `Default`,
+/// because every field here has to come from the file (see [`Self::logit_scale`]).
+///
+/// Small on purpose: the layer pattern comes from `{arch}.attention.sliding_window_pattern` (the
+/// same key and parse Gemma 3n uses), and the window, the softcap and the rope base come from
+/// the shared keys, so the factor on the logits is the only field particular to this
+/// architecture.
+#[derive(Debug, Clone)]
+pub struct MuseGlimmerConfig {
+    /// The factor the logits are multiplied by before the tanh softcap.
+    ///
+    /// The GGUF names this `logit_scale`. Upstream's configuration calls the same number
+    /// `output_multiplier`, and **no key of that name is in the file**, so reading it under the
+    /// upstream name finds nothing. There is no default: a file of this architecture that does
+    /// not state the factor is refused, because a factor that is missing cannot be told from one
+    /// that happens to be 1.
+    pub logit_scale: f32,
+}
+
+/// What a Muse Glimmer file states, and what this refuses.
+///
+/// The numbers are the ones a real file of this architecture carries, read out of its header,
+/// so a mistake in a key's name or type fails here rather than on a 15 GiB download. Nothing
+/// here reaches the network: the bytes are written by hand below.
+#[cfg(test)]
+mod muse_glimmer_config_reads_what_the_file_states {
+    use super::{Llama3Config, ModelArch, ARCH_KEY, MUSE_GLIMMER_POST_NORM_EPS};
+    use crate::gguf::GgufFile;
+
+    const T_U32: u32 = 4;
+    const T_F32: u32 = 6;
+    const T_BOOL: u32 = 7;
+    const T_STRING: u32 = 8;
+    const T_ARRAY: u32 = 9;
+
+    /// Layers 3, 7, … 51 are the full-attention ones: thirteen periods of three sliding layers
+    /// and one full layer.
+    const FULL_ATTENTION_LAYERS: [usize; 13] = [3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51];
+
+    struct Kv {
+        bytes: Vec<u8>,
+        count: u64,
+    }
+
+    impl Kv {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                count: 0,
+            }
+        }
+        fn key(&mut self, k: &str, ty: u32) {
+            self.bytes
+                .extend_from_slice(&(k.len() as u64).to_le_bytes());
+            self.bytes.extend_from_slice(k.as_bytes());
+            self.bytes.extend_from_slice(&ty.to_le_bytes());
+            self.count += 1;
+        }
+        fn str(&mut self, k: &str, v: &str) {
+            self.key(k, T_STRING);
+            self.bytes
+                .extend_from_slice(&(v.len() as u64).to_le_bytes());
+            self.bytes.extend_from_slice(v.as_bytes());
+        }
+        fn u32(&mut self, k: &str, v: u32) {
+            self.key(k, T_U32);
+            self.bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fn f32(&mut self, k: &str, v: f32) {
+            self.key(k, T_F32);
+            self.bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        fn u32_array(&mut self, k: &str, v: &[u32]) {
+            self.key(k, T_ARRAY);
+            self.bytes.extend_from_slice(&T_U32.to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &n in v {
+                self.bytes.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        /// The writer the other builders in this file do not have: the layer pattern is an array
+        /// of bool, and an array of anything else must not be accepted in its place.
+        fn bool_array(&mut self, k: &str, v: &[bool]) {
+            self.key(k, T_ARRAY);
+            self.bytes.extend_from_slice(&T_BOOL.to_le_bytes());
+            self.bytes
+                .extend_from_slice(&(v.len() as u64).to_le_bytes());
+            for &b in v {
+                self.bytes.push(u8::from(b));
+            }
+        }
+    }
+
+    fn file_from(kv: Kv) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // no tensors: only metadata is read here
+        out.extend_from_slice(&kv.count.to_le_bytes());
+        out.extend_from_slice(&kv.bytes);
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        out
+    }
+
+    /// The pattern a real file carries: true on the sliding layers, false on the full ones.
+    fn pattern() -> Vec<bool> {
+        (0..52)
+            .map(|i| !FULL_ATTENTION_LAYERS.contains(&i))
+            .collect()
+    }
+
+    /// The whole-number keys a file of this architecture must state for this to read it.
+    const REQUIRED_U32: [(&str, u32); 8] = [
+        ("general.alignment", 32),
+        ("muse-glimmer.block_count", 52),
+        ("muse-glimmer.embedding_length", 6656),
+        ("muse-glimmer.feed_forward_length", 19968),
+        ("muse-glimmer.attention.head_count", 32),
+        ("muse-glimmer.attention.head_count_kv", 2),
+        ("muse-glimmer.attention.key_length", 128),
+        ("muse-glimmer.vocab_size", 202_048),
+    ];
+
+    /// The architecture and the whole-number keys: neither the factor nor the layer pattern.
+    fn required_only() -> Kv {
+        let mut kv = Kv::new();
+        kv.str(ARCH_KEY, "muse-glimmer");
+        for (k, v) in REQUIRED_U32 {
+            kv.u32(k, v);
+        }
+        kv
+    }
+
+    /// Everything required except the layer pattern, so a test about the pattern is refused for
+    /// the pattern and not for something else.
+    fn base_kv() -> Kv {
+        let mut kv = required_only();
+        kv.f32("muse-glimmer.logit_scale", 0.196_116_13);
+        kv
+    }
+
+    /// Everything required except the factor, **including a readable pattern**, so a test about
+    /// the factor is refused for the factor and not for the pattern.
+    fn without_factor() -> Kv {
+        let mut kv = required_only();
+        kv.bool_array("muse-glimmer.attention.sliding_window_pattern", &pattern());
+        kv
+    }
+
+    /// Every key a real file of this architecture states that this reads, with its value.
+    fn stated() -> Kv {
+        let mut kv = base_kv();
+        kv.u32("muse-glimmer.attention.value_length", 128);
+        kv.u32("muse-glimmer.rope.dimension_count", 128);
+        kv.u32("muse-glimmer.context_length", 1_048_576);
+        kv.u32("muse-glimmer.attention.sliding_window", 2048);
+        kv.f32("muse-glimmer.rope.freq_base", 500_000.0);
+        kv.f32("muse-glimmer.rope.freq_base_swa", 500_000.0);
+        kv.f32("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5);
+        kv.f32("muse-glimmer.final_logit_softcapping", 20.0);
+        kv.bool_array("muse-glimmer.attention.sliding_window_pattern", &pattern());
+        kv
+    }
+
+    #[test]
+    fn the_stated_keys_parse_into_the_config() {
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("config");
+        assert_eq!(c.arch, ModelArch::MuseGlimmer);
+        assert_eq!(c.num_layers, 52);
+        assert_eq!(c.hidden_dim, 6656);
+        assert_eq!(c.num_heads, 32);
+        assert_eq!(c.num_kv_heads, 2);
+        assert_eq!(c.head_dim, 128);
+        let muse = c.muse_glimmer.as_ref().expect("the muse sub-config");
+        assert_eq!(muse.logit_scale.to_bits(), 0.196_116_13f32.to_bits());
+    }
+
+    /// The pattern is read as fifty-two bools, and the layers it marks false are the ones that
+    /// run full attention. Asserting the count as well as the positions keeps an empty or short
+    /// array from passing as "no full layers".
+    #[test]
+    fn the_layer_pattern_is_fifty_two_bools_with_the_full_layers_every_fourth() {
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("config");
+        let read = c.sliding_window_pattern().expect("the pattern");
+        assert_eq!(read.len(), 52, "one entry per layer");
+        assert_eq!(read.len(), c.num_layers, "the pattern covers every layer");
+        let full: Vec<usize> = read
+            .iter()
+            .enumerate()
+            .filter(|(_, sliding)| !**sliding)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(full, FULL_ATTENTION_LAYERS.to_vec());
+        assert_eq!(full.len(), 13, "thirteen periods");
+    }
+
+    /// A file that states the scalar separately means something this does not know how to read:
+    /// the conversion folds it into the per-element weight, and applying both would square it.
+    #[test]
+    fn a_file_that_also_states_the_scalar_is_refused() {
+        let mut kv = stated();
+        // the value does not matter: the key being stated at all is what this refuses
+        kv.f32("muse-glimmer.qk_scale_factor", 2.0);
+        let bytes = file_from(kv);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert!(
+            Llama3Config::from_gguf(&gguf).is_none(),
+            "a file stating the scalar was read anyway"
+        );
+        // and the same file without that one key is read, or the refusal proves nothing
+        let ok = file_from(stated());
+        let gguf_ok = GgufFile::parse(&ok).expect("parse");
+        assert!(Llama3Config::from_gguf(&gguf_ok).is_some());
+    }
+
+    /// The factor is read under the name the file uses and no other. Upstream's name for the
+    /// same number is not a key in the file, so a build that reads it there finds nothing — and
+    /// must not substitute a value of its own.
+    #[test]
+    fn the_factor_is_not_read_under_the_upstream_name_and_has_no_default() {
+        // everything else a file needs, including a readable pattern, so the only thing missing
+        // is the factor under the name the file uses
+        let mut kv = without_factor();
+        // the number is there, under the name upstream uses, and nowhere else
+        kv.f32("muse-glimmer.output_multiplier", 0.196_116_13);
+        let bytes = file_from(kv);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert!(
+            Llama3Config::from_gguf(&gguf).is_none(),
+            "the factor was taken from the upstream name or defaulted"
+        );
+
+        // the same file with the factor under the file's own name is read, so the refusal above
+        // is about the name and not about something else being absent
+        let mut ok = without_factor();
+        ok.f32("muse-glimmer.logit_scale", 0.196_116_13);
+        let bytes = file_from(ok);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("the control case");
+        assert_eq!(
+            c.muse_glimmer.expect("sub-config").logit_scale.to_bits(),
+            0.196_116_13f32.to_bits()
+        );
+    }
+
+    /// The epsilon in the file is the f32 nearest one part in a hundred thousand, which is not
+    /// equal to that number in f64. Anything comparing it as f64 fails; this records the value
+    /// as bits so the next reader does not rediscover it.
+    #[test]
+    fn the_stated_norm_epsilon_is_the_f32_nearest_and_not_the_f64() {
+        let bytes = file_from(stated());
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        let c = Llama3Config::from_gguf(&gguf).expect("config");
+        assert_eq!(c.norm_eps.to_bits(), 1e-5f32.to_bits());
+        assert!(
+            f64::from(c.norm_eps) != 1e-5f64,
+            "the f32 and the f64 agreed, so this record is stale"
+        );
+    }
+
+    /// The pattern decides which layers run full attention, and those are the layers that do
+    /// not rotate. The file says nothing else about it — both rope bases it carries are the
+    /// same non-zero number — so a pattern that cannot be read must refuse the file instead of
+    /// leaving every layer to slide.
+    #[test]
+    fn a_pattern_that_cannot_be_read_refuses_the_file() {
+        const KEY: &str = "muse-glimmer.attention.sliding_window_pattern";
+        let mut compared = 0;
+
+        // absent, an array of numbers where bools belong, and one entry short of a layer
+        let cases: [(&str, Box<dyn Fn(&mut Kv)>); 3] = [
+            ("absent", Box::new(|_: &mut Kv| {})),
+            (
+                "numbers, not bools",
+                Box::new(|kv: &mut Kv| kv.u32_array(KEY, &[1u32; 52])),
+            ),
+            (
+                "51 of 52",
+                Box::new(|kv: &mut Kv| kv.bool_array(KEY, &pattern()[..51])),
+            ),
+        ];
+        for (name, spoil) in cases {
+            let mut kv = base_kv();
+            spoil(&mut kv);
+            let bytes = file_from(kv);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            assert!(Llama3Config::from_gguf(&gguf).is_none(), "{name}");
+            compared += 1;
+        }
+
+        // the same file with a readable pattern is read, or the three refusals prove nothing
+        let mut ok = base_kv();
+        ok.bool_array(KEY, &pattern());
+        let bytes = file_from(ok);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert!(Llama3Config::from_gguf(&gguf).is_some(), "the control case");
+
+        assert_eq!(compared, 3, "compared nothing");
+    }
+
+    /// The epsilon of the two norms on the sub-layer outputs is a constant here, because the
+    /// file carries no key for it. Pinning the value keeps a later edit from quietly reusing the
+    /// other epsilon for all four norms.
+    #[test]
+    fn the_post_norm_epsilon_is_a_constant_and_differs_from_the_stated_one() {
+        assert_eq!(MUSE_GLIMMER_POST_NORM_EPS.to_bits(), 1e-8f32.to_bits());
+        assert!(
+            MUSE_GLIMMER_POST_NORM_EPS < 1e-5f32,
+            "the two norms share an epsilon"
+        );
+    }
 }
 
 impl Llama3Config {
@@ -4417,6 +4751,35 @@ impl Llama3Config {
                 None
             };
 
+        // Muse Glimmer: the factor on the logits, under the name the file uses.
+        //
+        // `qk_scale_factor` is refused rather than read. The files this reads were converted
+        // with that scalar folded into the per-element `attn_q_norm` weight, and the kernel
+        // applies that weight once; a file that also states the scalar separately is saying
+        // something this does not know how to read, and applying both would square it.
+        let muse_glimmer = if arch == ModelArch::MuseGlimmer {
+            if gguf
+                .meta_f32(&format!("{prefix}.qk_scale_factor"))
+                .is_some()
+            {
+                return None;
+            }
+            // The layer pattern decides which layers run full attention, and those are the
+            // layers whose rotary embeddings are off. Nothing else in the file says so: both
+            // rope bases it carries are the same non-zero number. So a file of this
+            // architecture whose pattern is absent, of the wrong type, or of a length other
+            // than one entry per layer is refused rather than read as "every layer slides".
+            match sliding_window_pattern.as_ref() {
+                Some(p) if p.len() == num_layers => {}
+                _ => return None,
+            }
+            Some(MuseGlimmerConfig {
+                logit_scale: gguf.meta_f32(&format!("{prefix}.logit_scale"))?,
+            })
+        } else {
+            None
+        };
+
         let gemma3n = if sliding_window_pattern.is_some()
             || activation_sparsity_scale.is_some()
             || shared_kv_layers.is_some()
@@ -4557,6 +4920,7 @@ impl Llama3Config {
             gemma4,
             deepseek_v3,
             kimi_delta,
+            muse_glimmer,
         })
     }
 
@@ -4736,6 +5100,7 @@ impl Llama3Config {
             gemma4: None,
             deepseek_v3: None,
             kimi_delta: None,
+            muse_glimmer: None,
         }
     }
 
@@ -9703,6 +10068,7 @@ mod kimi_k3_forward_helpers_tests {
                 mxfp4_group_size: None,
                 mxfp4_num_bits: None,
             }),
+            muse_glimmer: None,
         }
     }
 
@@ -11961,6 +12327,7 @@ mod kimi_k3_model_tests {
                 mxfp4_group_size: None,
                 mxfp4_num_bits: None,
             }),
+            muse_glimmer: None,
         }
     }
 
@@ -23301,6 +23668,7 @@ mod tests {
                 mtp_layer: None,
             }),
             kimi_delta: None,
+            muse_glimmer: None,
         }
     }
 
@@ -23444,6 +23812,7 @@ mod tests {
                 mtp_layer: None,
             }),
             kimi_delta: None,
+            muse_glimmer: None,
         };
 
         // Build the two `SharedExpertMoeWeights` variants sharing everything
@@ -23816,6 +24185,7 @@ mod tests {
             gemma4: None,
             deepseek_v3: None,
             kimi_delta: None,
+            muse_glimmer: None,
         };
         assert!(llama_config.deepseek_mtp_layer().is_none());
     }
