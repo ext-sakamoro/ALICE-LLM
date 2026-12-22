@@ -20,7 +20,11 @@ pub fn apply_temperature(logits: &mut [f32], temperature: f32) {
     }
 }
 
-/// Why a sampling function refused its input. Nothing was changed when it did.
+/// Why a path that turns a prompt into tokens refused. Nothing was changed when it did.
+///
+/// Mostly about logits, but not only: the paths that generate also refuse a prompt they cannot
+/// begin from. That case lives here because every one of them returns this error or wraps it, so
+/// one variant reaches all of them; a separate type would have to be threaded through each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "dspark-serde", derive(serde::Serialize, serde::Deserialize))]
 #[non_exhaustive]
@@ -33,6 +37,19 @@ pub enum SamplingError {
     InvalidProbability { index: usize },
     /// `p` or the random value is `NaN`.
     InvalidParameter,
+    /// The prompt holds a token this build cannot turn into an embedding, at this position.
+    ///
+    /// Raised before any forward pass. The token is in the vocabulary — Muse Glimmer's image
+    /// token is the case — so the embedding table has a row for it and a lookup would succeed,
+    /// returning a vector that means nothing without the vision half of the model. Refusing is
+    /// the difference between saying so and answering a question about a picture that was never
+    /// read.
+    UnsupportedInputToken {
+        /// The token the prompt holds.
+        token: u32,
+        /// Where it is in the prompt's tokens, counting any prepended beginning-of-sequence.
+        position: usize,
+    },
 }
 
 impl core::fmt::Display for SamplingError {
@@ -42,6 +59,10 @@ impl core::fmt::Display for SamplingError {
             Self::AllMasked => f.write_str("every token is masked"),
             Self::InvalidProbability { index } => write!(f, "probability {index} is invalid"),
             Self::InvalidParameter => f.write_str("a sampling parameter is NaN"),
+            Self::UnsupportedInputToken { token, position } => write!(
+                f,
+                "token {token} at position {position} needs an embedding this build does not have"
+            ),
         }
     }
 }

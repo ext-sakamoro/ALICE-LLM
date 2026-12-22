@@ -7000,6 +7000,103 @@ mod the_layers_that_do_not_rotate_are_position_invariant {
     }
 }
 
+/// The rule that refuses a prompt naming something this build cannot embed.
+#[cfg(test)]
+mod a_prompt_that_names_what_cannot_be_embedded_is_refused {
+    use super::{Llama3Config, Llama3Model, ModelArch, MUSE_GLIMMER_IMAGE_TOKEN_ID};
+
+    #[test]
+    fn the_first_occurrence_is_reported_with_its_position() {
+        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+        // Twice, so an implementation that reports the last one is a different answer.
+        let tokens = [7, 1, token, 4, token, 9];
+        assert_eq!(
+            Llama3Model::first_unsupported(&tokens, Some(token)),
+            Some((token, 2)),
+            "the first occurrence, so a caller can point at the earliest place to fix"
+        );
+    }
+
+    #[test]
+    fn a_prompt_without_it_is_accepted() {
+        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+        assert_eq!(
+            Llama3Model::first_unsupported(&[7, 1, 4, 9], Some(token)),
+            None,
+            "a prompt of ordinary tokens must not be refused"
+        );
+        assert_eq!(
+            Llama3Model::first_unsupported(&[], Some(token)),
+            None,
+            "an empty prompt holds nothing to refuse"
+        );
+    }
+
+    /// Position 0 counts, which is where a prompt that begins with an image puts it.
+    #[test]
+    fn the_very_first_token_is_not_skipped() {
+        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+        assert_eq!(
+            Llama3Model::first_unsupported(&[token, 1, 2], Some(token)),
+            Some((token, 0)),
+            "an implementation that started its scan at one would miss exactly this prompt"
+        );
+    }
+
+    /// An architecture that names no unsupported token refuses nothing, whatever the prompt holds.
+    #[test]
+    fn nothing_is_refused_when_the_architecture_names_no_token() {
+        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+        assert_eq!(
+            Llama3Model::first_unsupported(&[token, token], None),
+            None,
+            "the same token is an ordinary token for an architecture without a vision half"
+        );
+        // Token 0 specifically: it is the beginning-of-sequence of several tokenizers, so an
+        // implementation that read "names no token" as "the token is 0" would refuse nearly every
+        // prompt of nearly every architecture. Measured: without this line that mutation passes.
+        assert_eq!(
+            Llama3Model::first_unsupported(&[0, 1, 2], None),
+            None,
+            "token 0 is ordinary, and is the beginning-of-sequence in several tokenizers"
+        );
+        assert_eq!(
+            Llama3Config::llama3_8b().unsupported_input_token(),
+            None,
+            "and that is the case for this one"
+        );
+    }
+
+    /// The token compared is the one the architecture names, not any token that happens to be big.
+    #[test]
+    fn a_different_large_token_is_not_refused() {
+        let token = MUSE_GLIMMER_IMAGE_TOKEN_ID;
+        for other in [token - 1, token + 1, 202_047] {
+            assert_eq!(
+                Llama3Model::first_unsupported(&[other], Some(token)),
+                None,
+                "{other} is not the token this architecture cannot embed"
+            );
+        }
+    }
+
+    /// The architecture that has one, named from the config rather than assumed.
+    #[test]
+    fn the_architecture_supplies_the_token() {
+        let muse = Llama3Config {
+            arch: ModelArch::MuseGlimmer,
+            ..Llama3Config::llama3_8b()
+        };
+        let token = muse
+            .unsupported_input_token()
+            .expect("this architecture names one");
+        assert_eq!(
+            Llama3Model::first_unsupported(&[0, token], muse.unsupported_input_token()),
+            Some((token, 1))
+        );
+    }
+}
+
 /// Scale the logits, then soft-cap them, in that order.
 ///
 /// Both steps are optional and an architecture may state either, both or neither. The order is
@@ -18080,6 +18177,50 @@ impl<'a> Llama3Model<'a> {
     /// # Errors
     ///
     /// [`SamplingError`] when the model produces logits there is nothing to sample from.
+    /// The first token of `tokens` equal to `unsupported`, with where it is.
+    ///
+    /// Separate from the encoding step so the rule can be checked on its own: building a tokenizer
+    /// whose vocabulary reaches Muse Glimmer's image token would need a 200,048-row embedding table,
+    /// which no fixture here has. What that leaves untested is the one line that calls this, and the
+    /// nine paths that call *that* are covered by them all going through the same function.
+    ///
+    /// `None` for `unsupported` means every token of the vocabulary stands for itself, and then no
+    /// scan happens at all.
+    fn first_unsupported(tokens: &[u32], unsupported: Option<u32>) -> Option<(u32, usize)> {
+        let unsupported = unsupported?;
+        tokens
+            .iter()
+            .position(|&t| t == unsupported)
+            .map(|position| (unsupported, position))
+    }
+
+    /// The prompt's tokens, with the beginning-of-sequence the tokenizer asks for, refusing a
+    /// token this build cannot turn into an embedding.
+    ///
+    /// Every path that generates goes through here, which is the point: the refusal is one place
+    /// rather than nine, so a new path gets it by construction instead of by remembering. Before
+    /// this existed the nine paths each held their own copy of the encode-and-prepend step.
+    ///
+    /// The position counts the prepended token, because that is the sequence the forward pass
+    /// receives and the number a caller can act on.
+    fn encode_prompt(
+        &self,
+        tokenizer: &GgufTokenizer,
+        prompt: &str,
+    ) -> Result<Vec<u32>, SamplingError> {
+        let mut tokens = tokenizer.encode(prompt);
+        // Only prepend BOS if the tokenizer's add_bos_token is True (Qwen 3: False).
+        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
+            tokens.insert(0, tokenizer.bos_id);
+        }
+        if let Some((token, position)) =
+            Self::first_unsupported(&tokens, self.config.unsupported_input_token())
+        {
+            return Err(SamplingError::UnsupportedInputToken { token, position });
+        }
+        Ok(tokens)
+    }
+
     pub fn generate(
         &mut self,
         tokenizer: &GgufTokenizer,
@@ -18089,12 +18230,7 @@ impl<'a> Llama3Model<'a> {
         top_k: usize,
     ) -> Result<GenerateResult, SamplingError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        // Prepend BOS if not already present
-        // Only prepend BOS if the tokenizer's add_bos_token is True (Qwen 3: False).
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         let prompt_token_count = tokens.len();
@@ -18202,11 +18338,7 @@ impl<'a> Llama3Model<'a> {
         draft_layers: usize,
     ) -> Result<GenerateResult, SamplingError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        // Only prepend BOS if the tokenizer's add_bos_token is True (Qwen 3: False).
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         let prompt_token_count = tokens.len();
@@ -18368,11 +18500,7 @@ impl<'a> Llama3Model<'a> {
         spec_k: usize,
     ) -> Result<GenerateResult, SamplingError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        // Only prepend BOS if the tokenizer's add_bos_token is True (Qwen 3: False).
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         draft_model.clear_cache();
@@ -18598,10 +18726,7 @@ impl<'a> Llama3Model<'a> {
         }
 
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         draft_model.clear_cache();
@@ -18804,10 +18929,7 @@ impl<'a> Llama3Model<'a> {
         crate::speculative_dspark::DsparkError,
     > {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         draft_model.clear_cache();
@@ -19093,11 +19215,7 @@ impl<'a> Llama3Model<'a> {
         top_k: usize,
     ) -> Result<GenerateResult, SamplingError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        // Only prepend BOS if the tokenizer's add_bos_token is True (Qwen 3: False).
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         let prompt_token_count = tokens.len();
@@ -19497,11 +19615,7 @@ impl<'a> Llama3Model<'a> {
         draft_layers: usize,
     ) -> Result<GenerateResult, SamplingError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        // Only prepend BOS if the tokenizer's add_bos_token is True (Qwen 3: False).
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let mut tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         let prompt_token_count = tokens.len();
@@ -19910,10 +20024,7 @@ impl<'a> Llama3Model<'a> {
         top_k: usize,
     ) -> Result<GenerateResult, GrammarGenError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         let prompt_token_count = tokens.len();
@@ -19997,10 +20108,7 @@ impl<'a> Llama3Model<'a> {
         top_k: usize,
     ) -> Result<GrammarGenResult, GrammarGenError> {
         let start = Instant::now();
-        let mut tokens = tokenizer.encode(prompt);
-        if tokenizer.add_bos_token && (tokens.is_empty() || tokens[0] != tokenizer.bos_id) {
-            tokens.insert(0, tokenizer.bos_id);
-        }
+        let tokens = self.encode_prompt(tokenizer, prompt)?;
 
         self.clear_cache();
         let prompt_token_count = tokens.len();
