@@ -508,6 +508,12 @@ step "ci.yml / docs_lint: Docs lint (tests)"
 ( export CARGO_TERM_COLOR="always"; python scripts/test_docs_lint.py )
 )
 
+step "ci.yml / docs_lint: Muse Glimmer upstream contract (tests, offline)"
+(
+  gh_step ci.yml.docs_lint
+( export CARGO_TERM_COLOR="always"; python scripts/test_muse_glimmer_upstream_contract.py )
+)
+
 step "ci.yml / docs_lint: CI test coverage (tests)"
 (
   gh_step ci.yml.docs_lint

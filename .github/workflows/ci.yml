@@ -81,6 +81,10 @@ jobs:
           python-version: "3.12"
       - name: Docs lint (tests)
         run: python scripts/test_docs_lint.py
+      # the dated upstream comparison itself is run by hand (it needs a network); what runs here
+      # is the machinery it reads with, so a parser that decodes nothing cannot print agreement
+      - name: Muse Glimmer upstream contract (tests, offline)
+        run: python scripts/test_muse_glimmer_upstream_contract.py
       # every tests/*.rs is run by a `cargo test` of some workflow, with the features its
       # #![cfg] / #[cfg] lines need (a file no step names would run 0 tests and stay green)
       - name: CI test coverage (tests)
