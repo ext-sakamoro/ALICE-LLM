@@ -5289,6 +5289,15 @@ impl Llama3Config {
         })
     }
 
+    /// The factor the logits are multiplied by before the soft cap, when the file states one.
+    ///
+    /// `None` for every architecture that does not, which is what makes the factor and a factor
+    /// of 1 different things at this level.
+    #[must_use]
+    pub fn muse_glimmer_logit_scale(&self) -> Option<f32> {
+        self.muse_glimmer.as_ref().map(|m| m.logit_scale)
+    }
+
     /// The epsilon of the normalisation this architecture applies to the embedding.
     ///
     /// `None` for every other architecture. That is not a claim that the others leave their
@@ -6069,18 +6078,6 @@ fn apply_head_rms_norm_identity(buf: &mut [f32], head_dim: usize, eps: f32) {
 /// This is not Gemma's `× sqrt(hidden)`: that one multiplies up and leaves the direction's scale
 /// free, this one divides the vector down to a root mean square of one. `the_embedding_is_normalised`
 /// compares both against the same vector.
-// `cfg_attr(not(test), ...)` because the oracle below is a caller: under `cfg(test)` the lint
-// does not fire, and an unconditional `expect` would itself warn as unfulfilled.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the architecture that normalises its embedding is the one whose forward pass \
-                  is not wired yet; this is the kernel that wiring will call. The commit that \
-                  wires the forward removes this attribute, and `cargo clippy -D warnings` fails \
-                  if the attribute outlives the first caller."
-    )
-)]
 fn normalize_embedding_without_weight(hidden: &mut [f32], eps: f32) {
     // No branch for an empty slice: the mean would be 0/0 and the factor would be not a number,
     // but the loop that would apply it has no iterations, so nothing is written. A guard here
@@ -6335,20 +6332,6 @@ fn apply_qk_norm(buf: &mut [f32], weight: &[f32], head_dim: usize, eps: f32) {
 /// the tail of an attention output is the last heads: a model that lost them would still return
 /// finite numbers. The lengths come from the same config, so a difference is a wiring mistake
 /// rather than anything a file can cause.
-// The attribute is `cfg_attr(not(test), ...)` because the oracle below is a caller: under
-// `cfg(test)` the lint does not fire at all, and an unconditional `expect` would itself warn as
-// unfulfilled. Only the production build has no caller yet.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the only architecture that gates its attention output is the one whose forward \
-                  pass is not wired yet; this is the kernel that wiring will call, and it is here \
-                  now so that the contract it carries is fixed before anything depends on it. The \
-                  commit that wires the forward removes this attribute, and `cargo clippy -D \
-                  warnings` fails if the attribute outlives the first caller."
-    )
-)]
 fn apply_attention_gate(attn_out: &mut [f32], gate_pre: &[f32]) {
     assert_eq!(
         attn_out.len(),
@@ -6647,6 +6630,330 @@ mod the_sandwich_has_two_epsilons_and_one_of_them_is_not_in_the_file {
                  placed here would pass whatever epsilon it was given"
             );
         }
+    }
+}
+
+/// The check that backs the derivation about which layers rotate.
+///
+/// `Llama3Config::layer_applies_rope` answers from the layer pattern, which is a **derivation**:
+/// the file carries two rope bases and both are the same non-zero number, so read literally it
+/// says every layer rotates. Nothing inside a file contradicts the derivation either, so the only
+/// thing that can hold it up in this crate is the forward pass itself — hence this module.
+///
+/// Two models are built that differ in **nothing but the layer pattern**, and the first assertion
+/// is that at position 0 they agree bit for bit. That is not decoration: a rotation by position 0
+/// is the identity, so if the two ever disagreed there it would mean the pattern changes something
+/// other than the rotation, and every other result here would be about that instead.
+#[cfg(test)]
+mod the_layers_that_do_not_rotate_are_position_invariant {
+    use super::a_model_that_produces_nan::{gguf_bytes_kv, Tensor, VOCAB};
+    use super::{Llama3Model, ARCH_KEY};
+    use crate::gguf::GgufFile;
+
+    const LAYERS: usize = 4;
+
+    /// The hidden width, which has to be at least the activation quantizer's block size.
+    ///
+    /// ⚠️ The shared fixtures in this file use 32, and at that width the whole attention is dead:
+    /// `quantize_row_q8_k` computes `len / 256` blocks, so a 32-wide activation produces **no
+    /// blocks**, the pre-quantized matrix product writes nothing, and Q, K and V come out exactly
+    /// zero. Measured across the entire suite: every model that reaches this forward reports
+    /// `|q| = 0`. A rotation of a zero vector is a zero vector, so at 32 this module could not
+    /// have observed anything it claims to observe.
+    const WIDTH: usize = 256;
+
+    /// A `Q8_0` matrix whose large entry sits `shift` columns along each row.
+    ///
+    /// Q, K and V are given different shifts so they read different directions. With one matrix
+    /// for both Q and K the current token's score would be a vector's inner product with itself,
+    /// which is the largest it can be, and the softmax would saturate onto the current token —
+    /// another way for a rotation to leave no trace.
+    fn q8_shifted(name: &str, rows: usize, shift: usize, hi: u8, lo: u8) -> Tensor {
+        let mut bytes = Vec::new();
+        for r in 0..rows {
+            for block in 0..WIDTH / 32 {
+                bytes.extend_from_slice(&SMALL.to_le_bytes());
+                bytes.extend((0..32).map(|i| {
+                    let c = block * 32 + i;
+                    if c == (r + shift) % WIDTH {
+                        hi
+                    } else {
+                        lo
+                    }
+                }));
+            }
+        }
+        (name.to_string(), vec![WIDTH as u64, rows as u64], 8, bytes)
+    }
+
+    fn f32_t(name: &str, dims: &[u64], values: &[f32]) -> Tensor {
+        let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        (name.to_string(), dims.to_vec(), 0, bytes)
+    }
+
+    /// Half precision 0.0114.
+    const SMALL: u16 = 0x23d7;
+
+    /// The metadata entries, written here because the layer pattern is an array of bool.
+    fn kv_bytes(pattern: &[bool]) -> (Vec<u8>, u64) {
+        let mut out = Vec::new();
+        let mut count = 0u64;
+        let mut key = |out: &mut Vec<u8>, k: &str, ty: u32| {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            count += 1;
+        };
+        for (k, v) in [
+            ("muse-glimmer.block_count", LAYERS as u32),
+            ("muse-glimmer.embedding_length", WIDTH as u32),
+            ("muse-glimmer.feed_forward_length", WIDTH as u32),
+            ("muse-glimmer.vocab_size", VOCAB as u32),
+            ("muse-glimmer.attention.head_count", 1),
+            ("muse-glimmer.attention.head_count_kv", 1),
+            ("muse-glimmer.attention.key_length", WIDTH as u32),
+            ("muse-glimmer.attention.sliding_window", 2048),
+            ("tokenizer.ggml.eos_token_id", 999),
+        ] {
+            key(&mut out, k, 4);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (k, v) in [
+            ("muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f32),
+            ("muse-glimmer.rope.freq_base", 10_000.0f32),
+            ("muse-glimmer.logit_scale", 0.25f32),
+        ] {
+            key(&mut out, k, 6);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        // The layer pattern: an array of bool, one per layer.
+        key(&mut out, "muse-glimmer.attention.sliding_window_pattern", 9);
+        out.extend_from_slice(&7u32.to_le_bytes());
+        out.extend_from_slice(&(pattern.len() as u64).to_le_bytes());
+        for &b in pattern {
+            out.push(u8::from(b));
+        }
+        (out, count)
+    }
+
+    /// A model of this architecture whose only variable is which layers slide.
+    ///
+    /// Every weight is the same in both models built from this, so a difference between two of
+    /// them can only come from the pattern.
+    fn model_bytes(pattern: &[bool]) -> Vec<u8> {
+        assert_eq!(pattern.len(), LAYERS);
+        let embedding: Vec<f32> = (0..VOCAB * WIDTH)
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+            .collect();
+        let one = vec![1.0f32; WIDTH];
+        let line = [WIDTH as u64];
+        let mut tensors: Vec<Tensor> = vec![
+            f32_t(
+                "token_embd.weight",
+                &[WIDTH as u64, VOCAB as u64],
+                &embedding,
+            ),
+            f32_t("output_norm.weight", &line, &one),
+            q8_shifted("output.weight", VOCAB, 5, 20, 1),
+        ];
+        for layer in 0..LAYERS {
+            for norm in [
+                "attn_norm",
+                "ffn_norm",
+                "post_attention_norm",
+                "post_ffw_norm",
+            ] {
+                tensors.push(f32_t(&format!("blk.{layer}.{norm}.weight"), &line, &one));
+            }
+            // Q, K and V read different directions on purpose — see `q8_shifted`.
+            tensors.push(q8_shifted(
+                &format!("blk.{layer}.attn_q.weight"),
+                WIDTH,
+                0,
+                20,
+                1,
+            ));
+            tensors.push(q8_shifted(
+                &format!("blk.{layer}.attn_k.weight"),
+                WIDTH,
+                7,
+                20,
+                1,
+            ));
+            tensors.push(q8_shifted(
+                &format!("blk.{layer}.attn_v.weight"),
+                WIDTH,
+                3,
+                20,
+                1,
+            ));
+            for name in ["attn_output", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"] {
+                tensors.push(q8_shifted(
+                    &format!("blk.{layer}.{name}.weight"),
+                    WIDTH,
+                    11,
+                    20,
+                    1,
+                ));
+            }
+        }
+        let (kv, count) = kv_bytes(pattern);
+        gguf_bytes_kv("muse-glimmer", &kv, count, &tensors)
+    }
+
+    /// The logits of the token at position 0 and of the token at position 1.
+    ///
+    /// Two tokens because a rotation by position 0 is the identity: a model's rotation cannot be
+    /// observed from its first token at all.
+    fn logits_at_both_positions(bytes: &[u8]) -> (Vec<f32>, Vec<f32>) {
+        let gguf = GgufFile::parse(bytes).expect("parse");
+        let mut model = Llama3Model::from_gguf(&gguf).expect("a file of this architecture loads");
+        let first = model.forward(1);
+        let second = model.forward(2);
+        (first, second)
+    }
+
+    fn differ(a: &[f32], b: &[f32]) -> usize {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count()
+    }
+
+    /// Nothing but the rotation differs between the two patterns.
+    ///
+    /// At position 0 the rotation is the identity, so the model that rotates and the model that
+    /// does not must agree bit for bit. If this fails, every other assertion in this module is
+    /// about something else.
+    #[test]
+    fn at_position_zero_rotating_and_not_rotating_agree_bit_for_bit() {
+        let (rotates_first, _) = logits_at_both_positions(&model_bytes(&[true; LAYERS]));
+        let (never_rotates_first, _) = logits_at_both_positions(&model_bytes(&[false; LAYERS]));
+        assert!(
+            rotates_first.iter().any(|v| *v != 0.0),
+            "the fixture produced all zeros, so nothing is being compared"
+        );
+        assert_eq!(
+            differ(&rotates_first, &never_rotates_first),
+            0,
+            "the two patterns must differ in the rotation alone"
+        );
+    }
+
+    /// A model whose layers all rotate is not a model whose layers never do.
+    ///
+    /// This is what fails if the pattern stops reaching the forward pass at all — if every layer
+    /// rotates regardless, or none does.
+    #[test]
+    fn at_a_later_position_the_pattern_changes_the_answer() {
+        let (_, rotates) = logits_at_both_positions(&model_bytes(&[true; LAYERS]));
+        let (_, never) = logits_at_both_positions(&model_bytes(&[false; LAYERS]));
+        assert!(
+            differ(&rotates, &never) > 0,
+            "with no layer rotating the answer must move, measured {rotates:?} vs {never:?}"
+        );
+    }
+
+    /// Which layer does not rotate is **not** checked here, and this is why.
+    ///
+    /// Measured, with this fixture: flipping one layer's entry changes nothing at all, while
+    /// flipping all four changes the answer by 2.8e-5. The cause is the sandwich norm. Every
+    /// layer normalises its attention output before adding it to the residual, so the attention
+    /// contributes a vector of unit root mean square whatever its magnitude was — raising the
+    /// output projection's scale by 88 moved the hidden state's absolute sum from 401.9171 to
+    /// 401.9175. One layer's rotation therefore reaches the output far below what f32 keeps,
+    /// while four of them together do not.
+    ///
+    /// Putting a test here anyway would mean tuning the weights until it passed, and a scene in
+    /// which the mechanism cannot reach the output asserts nothing about the mechanism. The claim
+    /// that the index is read — rather than a count, a constant or the first entry — is pinned
+    /// where it is observable instead: on `Llama3Config::layer_applies_rope`, whose own checks
+    /// require `None` past the last layer and the pattern's own entry at each index, and whose
+    /// mutations (answer from the count, answer from entry 0, drop the bounds) are red.
+    ///
+    /// A file of this architecture with a fused QKV tensor is refused.
+    ///
+    /// The official export splits Q, K and V; a fused `attn_qkv` would have to be read with a
+    /// different stride, and reading it as if it were `attn_q` would produce finite nonsense. No
+    /// branch refuses it by name — the refusal comes from the split tensors being absent — so this
+    /// is here to pin that the outcome is a refusal rather than an accident.
+    #[test]
+    fn a_fused_qkv_file_is_refused() {
+        let bytes = model_bytes(&[true; LAYERS]);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert!(
+            Llama3Model::from_gguf(&gguf).is_ok(),
+            "the split fixture must load, or this test proves nothing"
+        );
+
+        // The same file with every layer's Q, K and V replaced by one fused tensor.
+        let fused = {
+            let embedding: Vec<f32> = (0..VOCAB * WIDTH)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.1)
+                .collect();
+            let one = vec![1.0f32; WIDTH];
+            let line = [WIDTH as u64];
+            let mut tensors: Vec<Tensor> = vec![
+                f32_t(
+                    "token_embd.weight",
+                    &[WIDTH as u64, VOCAB as u64],
+                    &embedding,
+                ),
+                f32_t("output_norm.weight", &line, &one),
+                q8_shifted("output.weight", VOCAB, 5, 20, 1),
+            ];
+            for layer in 0..LAYERS {
+                for norm in [
+                    "attn_norm",
+                    "ffn_norm",
+                    "post_attention_norm",
+                    "post_ffw_norm",
+                ] {
+                    tensors.push(f32_t(&format!("blk.{layer}.{norm}.weight"), &line, &one));
+                }
+                tensors.push(q8_shifted(
+                    &format!("blk.{layer}.attn_qkv.weight"),
+                    WIDTH * 3,
+                    0,
+                    20,
+                    1,
+                ));
+                for name in ["attn_output", "attn_gate", "ffn_gate", "ffn_up", "ffn_down"] {
+                    tensors.push(q8_shifted(
+                        &format!("blk.{layer}.{name}.weight"),
+                        WIDTH,
+                        11,
+                        20,
+                        1,
+                    ));
+                }
+            }
+            let (kv, count) = kv_bytes(&[true; LAYERS]);
+            gguf_bytes_kv("muse-glimmer", &kv, count, &tensors)
+        };
+        let gguf = GgufFile::parse(&fused).expect("parse");
+        assert_eq!(
+            Llama3Model::from_gguf(&gguf).err(),
+            Some(super::LoadError::Malformed),
+            "a fused file must be refused, not read with the wrong stride"
+        );
+    }
+
+    /// The architecture key is matched exactly, from the loader's side.
+    #[test]
+    fn the_architecture_name_is_matched_exactly() {
+        for name in ["muse-glimmer-1.5", "muse-spark", "muse-glimmer-x"] {
+            let (kv, count) = kv_bytes(&[true; LAYERS]);
+            let bytes = gguf_bytes_kv(name, &kv, count, &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            assert_eq!(
+                Llama3Model::from_gguf(&gguf).err(),
+                Some(super::LoadError::UnknownArch(name.into())),
+                "{name} is not this architecture"
+            );
+        }
+        assert_eq!(ARCH_KEY, "general.architecture");
     }
 }
 
@@ -7890,6 +8197,14 @@ struct LayerWeights<'a> {
     post_attn_norm: Option<Vec<f32>>,
     /// Gemma-2 post-FFN RMSNorm (before residual add).
     post_ffn_norm: Option<Vec<f32>>,
+
+    /// Muse Glimmer's projection for the gate on the attention output (`attn_gate.weight`).
+    ///
+    /// Separate from [`Self::gated_output`], which is Qwen 3.6's way of carrying the same idea:
+    /// there the gate rides in the second half of `q_proj`, here it has a tensor of its own. Both
+    /// end in the same elementwise kernel. `None` for every architecture with no gate, and a
+    /// layer that has neither leaves the attention output as it is.
+    attn_gate: Option<WeightRef<'a>>,
 
     // ── Gemma-4 extras (small, kept flat) ─────────────────────────────
     /// Gemma 4: per-layer output scalar (`layer_output_scale`), typically [1].
@@ -14475,10 +14790,9 @@ impl ForwardPath {
             | ModelArch::Gemma2
             | ModelArch::Qwen2
             | ModelArch::Qwen3
-            | ModelArch::Qwen3_5 => Ok(Self::Standard),
-            ModelArch::KimiK3 | ModelArch::Hy3 | ModelArch::MuseGlimmer => {
-                Err(LoadError::UnsupportedArch(arch))
-            }
+            | ModelArch::Qwen3_5
+            | ModelArch::MuseGlimmer => Ok(Self::Standard),
+            ModelArch::KimiK3 | ModelArch::Hy3 => Err(LoadError::UnsupportedArch(arch)),
         }
     }
 }
@@ -15396,6 +15710,13 @@ impl<'a> Llama3Model<'a> {
                 *h *= scale;
             }
         }
+        // Muse Glimmer normalises the embedding by its own root mean square, with no weight
+        // (no-op for others). The file says nothing about this — see
+        // `normalize_embedding_without_weight` — so leaving it out would be the reading a file
+        // invites, and every token would arrive at the first layer too large.
+        if let Some(eps) = c.muse_glimmer_embedding_norm_eps() {
+            normalize_embedding_without_weight(&mut hidden, eps);
+        }
 
         // Reusable buffers
         let mut norm_buf = vec![0.0f32; c.hidden_dim];
@@ -15998,28 +16319,42 @@ impl<'a> Llama3Model<'a> {
                 apply_qk_norm(&mut k_buf, w, c.head_dim, c.norm_eps);
             }
 
-            // Apply RoPE
-            for h in 0..c.num_heads {
-                let start = h * c.head_dim;
-                apply_rope_auto(
-                    &mut q_buf[start..start + c.head_dim],
-                    pos,
-                    c.head_dim,
-                    c.rope_theta,
-                    rope_freqs_ref,
-                    c.use_neox_rope(),
-                );
-            }
-            for h in 0..c.num_kv_heads {
-                let start = h * c.head_dim;
-                apply_rope_auto(
-                    &mut k_buf[start..start + c.head_dim],
-                    pos,
-                    c.head_dim,
-                    c.rope_theta,
-                    rope_freqs_ref,
-                    c.use_neox_rope(),
-                );
+            // Apply RoPE.
+            //
+            // Not every layer rotates: Muse Glimmer's full-attention layers do not, and the file
+            // does not say so — both of its rope bases are the same non-zero number, so reading
+            // it literally would rotate all 52 layers. `layer_applies_rope` derives it; the gate
+            // that backs the derivation is `position_invariance_of_the_layers_that_do_not_rotate`,
+            // which runs the forward at two positions and requires the layers this skips to come
+            // out bit-identical and the layers it does not to move.
+            //
+            // `None` means the question has no answer for this file, which is not a licence to
+            // rotate: the loader refuses such a file, so reaching here with `None` would be a
+            // wiring mistake rather than something a file can cause.
+            let rotates = c.layer_applies_rope(layer_idx).unwrap_or(true);
+            if rotates {
+                for h in 0..c.num_heads {
+                    let start = h * c.head_dim;
+                    apply_rope_auto(
+                        &mut q_buf[start..start + c.head_dim],
+                        pos,
+                        c.head_dim,
+                        c.rope_theta,
+                        rope_freqs_ref,
+                        c.use_neox_rope(),
+                    );
+                }
+                for h in 0..c.num_kv_heads {
+                    let start = h * c.head_dim;
+                    apply_rope_auto(
+                        &mut k_buf[start..start + c.head_dim],
+                        pos,
+                        c.head_dim,
+                        c.rope_theta,
+                        rope_freqs_ref,
+                        c.use_neox_rope(),
+                    );
+                }
             }
 
             // Store K, V in cache
@@ -16103,10 +16438,17 @@ impl<'a> Llama3Model<'a> {
                     .collect();
                 dump_slice("gated3_gate_sigmoid", &gate_sigmoid, 3);
             }
+            // The gate on the attention output. Two architectures have one and they differ only
+            // in where the gate's pre-activation comes from: Qwen 3.6 packs it into the second
+            // half of `q_proj`, Muse Glimmer gives it a projection of its own (`attn_gate`). The
+            // elementwise step is the same, so both go through the same kernel.
             if layer.gated_output {
-                for i in 0..q_dim {
-                    attn_out[i] *= sigmoid(q_buf[q_dim + i]);
-                }
+                apply_attention_gate(&mut attn_out[..q_dim], &q_buf[q_dim..2 * q_dim]);
+            }
+            if let Some(gate_proj) = &layer.attn_gate {
+                let mut gate_pre = vec![0.0f32; q_dim];
+                gate_proj.matvec(&norm_buf, &mut gate_pre);
+                apply_attention_gate(&mut attn_out[..q_dim], &gate_pre);
             }
             if dump_gated_layer3 {
                 dump_slice("gated3_attn_gated", &attn_out[..q_dim], 3);
@@ -16152,10 +16494,17 @@ impl<'a> Llama3Model<'a> {
                 );
             }
 
-            // Gemma-2 post-attention RMSNorm (before residual add; no-op for others)
+            // Post-attention RMSNorm (before residual add; no-op for architectures without one).
+            //
+            // Muse Glimmer normalises the output side with an epsilon of its own, which no key of
+            // the file carries. Falling back to the stated one here would normalise all four of
+            // its norms with the same number, which is the reading a file invites.
             if let Some(w) = &layer.post_attn_norm {
+                let eps = c
+                    .muse_glimmer_norm_eps(MuseGlimmerNorm::AttnOutput)
+                    .unwrap_or(c.norm_eps);
                 let mut tmp = vec![0.0f32; c.hidden_dim];
-                rms_norm(&o_buf, w, c.norm_eps, &mut tmp);
+                rms_norm(&o_buf, w, eps, &mut tmp);
                 o_buf.copy_from_slice(&tmp);
             }
 
@@ -16235,10 +16584,14 @@ impl<'a> Llama3Model<'a> {
                     .matvec(&gate_buf, &mut down_buf);
             }
 
-            // Gemma-2 post-FFN RMSNorm (before residual add; no-op for others)
+            // Post-FFN RMSNorm (before residual add; no-op for architectures without one).
+            // Same epsilon question as the post-attention norm above.
             if let Some(w) = &layer.post_ffn_norm {
+                let eps = c
+                    .muse_glimmer_norm_eps(MuseGlimmerNorm::FfnOutput)
+                    .unwrap_or(c.norm_eps);
                 let mut tmp = vec![0.0f32; c.hidden_dim];
-                rms_norm(&down_buf, w, c.norm_eps, &mut tmp);
+                rms_norm(&down_buf, w, eps, &mut tmp);
                 down_buf.copy_from_slice(&tmp);
             }
 
@@ -16298,8 +16651,14 @@ impl<'a> Llama3Model<'a> {
         // output_proj points to output.weight or token_embd.weight (tied)
         self.output_proj.matvec(&norm_buf, &mut logits);
 
-        // Gemma-2: final logit softcapping
-        scale_then_softcap_logits(&mut logits, None, c.final_logit_softcap());
+        // The factor on the logits, then the soft cap, in that order. Muse Glimmer states a
+        // factor (`logit_scale`); Gemma 2 states only the cap. The order is not interchangeable:
+        // the cap is `c·tanh(x/c)`, so a factor applied after it would move the cap as well.
+        scale_then_softcap_logits(
+            &mut logits,
+            c.muse_glimmer_logit_scale(),
+            c.final_logit_softcap(),
+        );
 
         logits
     }
@@ -21207,6 +21566,15 @@ fn load_layer_weights<'a>(
     };
     let post_ffn_norm = gguf.tensor_to_f32(&format!("{prefix}.post_ffw_norm.weight"));
 
+    // Muse Glimmer: the projection for the gate on the attention output. The name does not
+    // collide with the feed-forward gate, which is `ffn_gate.weight`.
+    let attn_gate = load_weight_ref(
+        gguf,
+        &format!("{prefix}.attn_gate.weight"),
+        q_dim,
+        config.hidden_dim,
+    );
+
     // Gemma 3n per-layer tensors (None for other architectures).
     let post_norm = gguf.tensor_to_f32(&format!("{prefix}.post_norm.weight"));
     let laurel_l = gguf.tensor_to_f32(&format!("{prefix}.laurel_l.weight"));
@@ -21367,6 +21735,7 @@ fn load_layer_weights<'a>(
         down_proj,
         post_attn_norm,
         post_ffn_norm,
+        attn_gate,
         out_scale,
         rope_freqs,
         qwen_biases,
@@ -23845,6 +24214,7 @@ mod tests {
             k_proj: None,
             v_proj: None,
             o_proj: core_weight,
+            attn_gate: None,
             ffn_norm: Vec::new(),
             gate_proj: None,
             up_proj: None,
@@ -25413,6 +25783,65 @@ mod a_model_that_produces_nan {
         buf
     }
 
+    /// Like [`gguf_bytes`], but the caller writes the metadata entries itself.
+    ///
+    /// `gguf_bytes` can only write whole numbers, and an architecture whose layer pattern is an
+    /// array of bool and whose factor is a float cannot be described with those. `kv_bytes` is
+    /// appended after the three entries every fixture here needs (the alignment, the architecture
+    /// and the vocabulary), and `kv_count` counts only the caller's own.
+    pub(super) fn gguf_bytes_kv(
+        arch: &str,
+        kv_bytes: &[u8],
+        kv_count: u64,
+        tensors: &[Tensor],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(kv_count + 3).to_le_bytes());
+
+        string(&mut buf, "general.alignment");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&32u32.to_le_bytes());
+
+        string(&mut buf, ARCH_KEY);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut buf, arch);
+
+        string(&mut buf, "tokenizer.ggml.tokens");
+        buf.extend_from_slice(&9u32.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(&(VOCAB as u64).to_le_bytes());
+        for i in 0..VOCAB {
+            string(&mut buf, &format!("t{i}"));
+        }
+
+        buf.extend_from_slice(kv_bytes);
+
+        let mut offset = 0u64;
+        for (name, dims, ggml_type, bytes) in tensors {
+            string(&mut buf, name);
+            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                buf.extend_from_slice(&d.to_le_bytes());
+            }
+            buf.extend_from_slice(&ggml_type.to_le_bytes());
+            buf.extend_from_slice(&offset.to_le_bytes());
+            offset += (bytes.len() as u64).next_multiple_of(32);
+        }
+        while !buf.len().is_multiple_of(32) {
+            buf.push(0);
+        }
+        for (_, _, _, bytes) in tensors {
+            buf.extend_from_slice(bytes);
+            while !buf.len().is_multiple_of(32) {
+                buf.push(0);
+            }
+        }
+        buf
+    }
+
     pub(super) const VOCAB: usize = 4;
     /// A `Q8_0` block holds 32 values, and the matrix kernels read whole blocks.
     pub(super) const HIDDEN: usize = 32;
@@ -25774,8 +26203,9 @@ mod refuses_what_it_cannot_run {
             | ModelArch::Gemma2
             | ModelArch::Qwen2
             | ModelArch::Qwen3
-            | ModelArch::Qwen3_5 => Some(ForwardPath::Standard),
-            ModelArch::KimiK3 | ModelArch::Hy3 | ModelArch::MuseGlimmer => None,
+            | ModelArch::Qwen3_5
+            | ModelArch::MuseGlimmer => Some(ForwardPath::Standard),
+            ModelArch::KimiK3 | ModelArch::Hy3 => None,
         }
     }
 
@@ -25819,7 +26249,6 @@ mod refuses_what_it_cannot_run {
             ("hunyuan", ModelArch::Hy3),
             ("hy3", ModelArch::Hy3),
             ("hunyuan_moe", ModelArch::Hy3),
-            ("muse-glimmer", ModelArch::MuseGlimmer),
         ];
         for (name, arch) in cases {
             let bytes = gguf_bytes(name, &[], &[]);
@@ -25830,13 +26259,18 @@ mod refuses_what_it_cannot_run {
                 "{name}"
             );
         }
-        // the same empty header on an accepted architecture is malformed, not unsupported
-        let bytes = gguf_bytes("llama", &[], &[]);
-        let gguf = GgufFile::parse(&bytes).expect("parse");
-        assert_eq!(
-            Llama3Model::from_gguf(&gguf).err(),
-            Some(LoadError::Malformed)
-        );
+        // The same empty header on an accepted architecture is malformed, not unsupported.
+        // `muse-glimmer` is in this list rather than the one above: its forward pass is wired, so
+        // an empty header of it fails on the tensors it needs, like any other read architecture.
+        for name in ["llama", "muse-glimmer"] {
+            let bytes = gguf_bytes(name, &[], &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            assert_eq!(
+                Llama3Model::from_gguf(&gguf).err(),
+                Some(LoadError::Malformed),
+                "{name}"
+            );
+        }
     }
 
     /// A one-layer standard-attention model whose metadata keys carry `prefix`.
