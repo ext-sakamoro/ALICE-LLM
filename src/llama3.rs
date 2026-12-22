@@ -143,6 +143,20 @@ pub enum ModelArch {
     /// - GitHub: `Tencent-Hunyuan/Hy3` (weights + inference + RL)
     /// - HuggingFace: `tencent/Hy3` (BF16) + `tencent/Hy3-FP8`
     Hy3,
+    /// Muse Glimmer 1.5 family. A 52-layer dense decoder: three sliding-window layers (2048)
+    /// then one full-attention layer with rotary embeddings disabled, repeated thirteen times;
+    /// GQA with two key/value heads; a scaleless RMS norm on the queries and keys; a sigmoid
+    /// gate on the attention output; four norms per layer (the two on the sub-layer outputs use
+    /// their own epsilon); and a multiplier on the logits before the tanh softcap.
+    ///
+    /// The GGUF carries the architecture as `muse-glimmer`, matched exactly: the projector type
+    /// of the multimodal file is `muse-glimmer-1.5` and a sibling model is `muse-spark`, so a
+    /// prefix match would take files this does not describe.
+    ///
+    /// Loading is refused ([`LoadError::UnsupportedArch`]) until the forward pass lands: the
+    /// kernels above are what makes the logits mean anything, and a file read without them
+    /// returns finite, plausible, wrong numbers.
+    MuseGlimmer,
 }
 
 /// The GGUF metadata key every file states its architecture in.
@@ -200,6 +214,10 @@ impl ModelArch {
             // refine once the community lands a canonical prefix.
             Some("hy3" | "hy3moe" | "hunyuan_moe") => Some(Self::Hy3),
             Some(s) if s.starts_with("hunyuan") => Some(Self::Hy3),
+            // Exactly `muse-glimmer`: `muse-glimmer-1.5` names the projector type of the
+            // multimodal file and `muse-spark` is a different architecture, so a prefix match
+            // would take both.
+            Some("muse-glimmer") => Some(Self::MuseGlimmer),
             // An architecture this build does not describe, or none stated.
             // Both are refused by the caller; neither is read as Llama.
             Some(_) | None => None,
@@ -232,6 +250,8 @@ impl ModelArch {
             // `hunyuan` is the working guess based on the HuggingFace
             // model ids (`tencent/Hy3` under the Hunyuan org).
             Self::Hy3 => "hunyuan",
+            // The hyperparameter keys carry the same hyphenated string the file states.
+            Self::MuseGlimmer => "muse-glimmer",
         }
     }
 
@@ -13076,7 +13096,9 @@ impl ForwardPath {
             | ModelArch::Qwen2
             | ModelArch::Qwen3
             | ModelArch::Qwen3_5 => Ok(Self::Standard),
-            ModelArch::KimiK3 | ModelArch::Hy3 => Err(LoadError::UnsupportedArch(arch)),
+            ModelArch::KimiK3 | ModelArch::Hy3 | ModelArch::MuseGlimmer => {
+                Err(LoadError::UnsupportedArch(arch))
+            }
         }
     }
 }
@@ -24390,11 +24412,11 @@ mod refuses_what_it_cannot_run {
             | ModelArch::Qwen2
             | ModelArch::Qwen3
             | ModelArch::Qwen3_5 => Some(ForwardPath::Standard),
-            ModelArch::KimiK3 | ModelArch::Hy3 => None,
+            ModelArch::KimiK3 | ModelArch::Hy3 | ModelArch::MuseGlimmer => None,
         }
     }
 
-    const ALL: [ModelArch; 11] = [
+    const ALL: [ModelArch; 12] = [
         ModelArch::Llama,
         ModelArch::Mistral,
         ModelArch::Gemma2,
@@ -24406,6 +24428,7 @@ mod refuses_what_it_cannot_run {
         ModelArch::DeepSeekV3,
         ModelArch::KimiK3,
         ModelArch::Hy3,
+        ModelArch::MuseGlimmer,
     ];
 
     #[test]
@@ -24433,6 +24456,7 @@ mod refuses_what_it_cannot_run {
             ("hunyuan", ModelArch::Hy3),
             ("hy3", ModelArch::Hy3),
             ("hunyuan_moe", ModelArch::Hy3),
+            ("muse-glimmer", ModelArch::MuseGlimmer),
         ];
         for (name, arch) in cases {
             let bytes = gguf_bytes(name, &[], &[]);
@@ -24527,7 +24551,14 @@ mod refuses_what_it_cannot_run {
     /// names of such a file can match the llama naming exactly.
     #[test]
     fn an_unknown_architecture_is_refused_instead_of_read_as_llama() {
-        let names = ["muse-glimmer", "an-architecture-that-does-not-exist"];
+        // `muse-glimmer-1.5` is the projector type of the multimodal file and `muse-spark` is a
+        // different architecture: both share a prefix with one this build does describe, so they
+        // also pin that the match is exact rather than a prefix.
+        let names = [
+            "muse-glimmer-1.5",
+            "muse-spark",
+            "an-architecture-that-does-not-exist",
+        ];
         let mut compared = 0;
         for name in names {
             let bytes = standard_bytes(name, name);
@@ -24549,7 +24580,7 @@ mod refuses_what_it_cannot_run {
     /// The name every architecture this build describes is stated by. Refusing an unknown name
     /// is only correct if every known name still resolves, so the two are asserted together: a
     /// classifier that answers `None` to everything passes the refusal above on its own.
-    const NAMED: [(&str, ModelArch); 11] = [
+    const NAMED: [(&str, ModelArch); 12] = [
         ("llama", ModelArch::Llama),
         ("mistral", ModelArch::Mistral),
         ("gemma2", ModelArch::Gemma2),
@@ -24561,6 +24592,7 @@ mod refuses_what_it_cannot_run {
         ("deepseek2", ModelArch::DeepSeekV3),
         ("kimi-k3", ModelArch::KimiK3),
         ("hy3", ModelArch::Hy3),
+        ("muse-glimmer", ModelArch::MuseGlimmer),
     ];
 
     #[test]
