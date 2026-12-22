@@ -127,10 +127,11 @@ def crate_constant(name: str) -> str:
     A second copy of the number in this file would make the script agree with itself.
     """
     source = (REPO_ROOT / "src" / "llama3.rs").read_text(encoding="utf-8")
-    found = re.findall(rf"pub const {re.escape(name)}: f32 = ([^;]+);", source)
+    found = re.findall(rf"pub const {re.escape(name)}: (?:f32|u32) = ([^;]+);", source)
     if len(found) != 1:
         raise Mismatch(f"expected exactly one definition of {name} in src/llama3.rs, found {len(found)}")
-    return found[0].strip()
+    # Rust allows underscores in a number; Python's int() does too, but float() does not.
+    return found[0].strip().replace("_", "")
 
 
 def read_string(buf: bytes, pos: int) -> tuple[str, int]:
@@ -235,7 +236,24 @@ def check_configuration(report: Report) -> str:
         note="more than one would mean the file's single base cannot stand for all layers",
     )
 
-    # 3. Numbers this crate reads from the file rather than holding; printed so a rename shows up.
+    # 3. The other constant this crate holds because no key supplies it: the token that stands
+    #    where an image goes. It is stated outside `text_config`, at the top level.
+    whole = json.loads(body)
+    report.compare(
+        "the image token upstream states vs the constant in src/llama3.rs",
+        whole.get("image_token_id", "(absent)"),
+        int(crate_constant("MUSE_GLIMMER_IMAGE_TOKEN_ID")),
+        note="a text-only build cannot turn it into an embedding, and the text file has no key "
+        "for it, so the constant's only other source is a comment",
+    )
+    report.compare(
+        "the image token is inside the vocabulary",
+        whole.get("image_token_id", -1) < text.get("vocab_size", 0),
+        True,
+        note="which is why reading it succeeds and the answer is wrong rather than a panic",
+    )
+
+    # 4. Numbers this crate reads from the file rather than holding; printed so a rename shows up.
     for key in ("rms_norm_eps", "qk_scale_factor", "final_logit_softcapping", "output_multiplier"):
         report.note(f"upstream {key}", text.get(key, "(absent)"))
     report.note("upstream head_dim", text.get("head_dim", "(absent)"))

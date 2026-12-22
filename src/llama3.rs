@@ -3937,6 +3937,33 @@ pub enum MuseGlimmerNorm {
     FfnOutput,
 }
 
+/// The token Muse Glimmer puts where an image goes.
+///
+/// A text-only build cannot turn it into anything: the embedding it stands for comes from the
+/// vision half of the pair, which is a separate file ([`LoadError::VisionProjector`]). Looking it
+/// up in the token embedding table succeeds — the row exists — and yields a vector that means
+/// nothing, so a prompt that names an image would read as finite, plausible and wrong.
+///
+/// ⚠️ **The text file does not carry it.** Its metadata has no image token key (39 entries,
+/// measured), so this is a constant of the architecture rather than something read, for the same
+/// reason as [`MUSE_GLIMMER_POST_NORM_EPS`]: there is no key to read it from. The dated script
+/// compares it with the number upstream states.
+pub const MUSE_GLIMMER_IMAGE_TOKEN_ID: u32 = 200_092;
+
+/// The image token is inside the vocabulary, which is the whole difficulty: a lookup for it
+/// succeeds and returns a row, so the answer is wrong rather than a panic. Checked when this
+/// compiles rather than when a test runs, because both numbers are fixed.
+const _: () = assert!(
+    MUSE_GLIMMER_IMAGE_TOKEN_ID < MUSE_GLIMMER_VOCAB_SIZE,
+    "the image token must be inside the vocabulary it belongs to"
+);
+
+/// The vocabulary a file of this architecture states, as measured in its header.
+///
+/// Held only for the check above. Nothing reads it at run time: the loader reads the size from
+/// the file, because a file is free to state another one.
+const MUSE_GLIMMER_VOCAB_SIZE: u32 = 202_048;
+
 /// Muse Glimmer architecture-specific config.
 ///
 /// Built by the loader from the file and read by callers; there is deliberately no `Default`,
@@ -5287,6 +5314,20 @@ impl Llama3Config {
             MuseGlimmerNorm::AttnInput | MuseGlimmerNorm::FfnInput => self.norm_eps,
             MuseGlimmerNorm::AttnOutput | MuseGlimmerNorm::FfnOutput => MUSE_GLIMMER_POST_NORM_EPS,
         })
+    }
+
+    /// A token in the vocabulary that this build cannot turn into an embedding.
+    ///
+    /// `None` when every token of the vocabulary stands for itself, which is every architecture
+    /// here but one. For Muse Glimmer it is [`MUSE_GLIMMER_IMAGE_TOKEN_ID`]: the row exists in
+    /// the embedding table, so a lookup succeeds and returns a vector that means nothing without
+    /// the vision half of the pair.
+    ///
+    /// Returned rather than checked here so the refusal happens once, at the boundary where a
+    /// prompt becomes tokens, instead of in each of the paths that generate.
+    #[must_use]
+    pub fn unsupported_input_token(&self) -> Option<u32> {
+        (self.arch == ModelArch::MuseGlimmer).then_some(MUSE_GLIMMER_IMAGE_TOKEN_ID)
     }
 
     /// The factor the logits are multiplied by before the soft cap, when the file states one.
@@ -6943,7 +6984,9 @@ mod the_layers_that_do_not_rotate_are_position_invariant {
     /// The architecture key is matched exactly, from the loader's side.
     #[test]
     fn the_architecture_name_is_matched_exactly() {
-        for name in ["muse-glimmer-1.5", "muse-spark", "muse-glimmer-x"] {
+        // `muse-glimmer-1.5` is not here: it is the projector type of the pair and is refused as
+        // such, which `the_vision_half_of_a_pair_is_refused_as_a_projector` pins.
+        for name in ["muse-spark", "muse-glimmer-x", "muse-glimmer-2.0"] {
             let (kv, count) = kv_bytes(&[true; LAYERS]);
             let bytes = gguf_bytes_kv(name, &kv, count, &[]);
             let gguf = GgufFile::parse(&bytes).expect("parse");
@@ -14706,9 +14749,24 @@ pub enum LoadError {
     /// The file states no architecture at all (`general.architecture` is absent). A file that
     /// has not stated its type is not a Llama file; the key is required by the format.
     ArchUnstated,
+    /// The file is the vision half of a multimodal pair: a projector, not a model.
+    ///
+    /// Distinct from [`Self::UnknownArch`] because the name **is** known, and because the two ask
+    /// different things of a caller. An unknown name means this build cannot describe the file at
+    /// all; this means the file is the wrong half, and the text half is a separate download whose
+    /// own architecture this build does read. A caller that cannot tell them apart can only
+    /// report "unsupported" for what is really "you passed the companion file".
+    VisionProjector(Box<str>),
     /// The metadata or a tensor the architecture needs is missing or has the wrong shape.
     Malformed,
 }
+
+/// Architecture strings that name a multimodal projector rather than a model.
+///
+/// Only the ones measured in an upstream table of projector types are listed. A name is added
+/// here on evidence that it is a projector, not because it resembles one: a name wrongly listed
+/// here would refuse a text model with the wrong reason, which is worse than the generic refusal.
+const PROJECTOR_ARCHS: &[&str] = &["muse-glimmer-1.5"];
 
 impl core::fmt::Display for LoadError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -14724,6 +14782,12 @@ impl core::fmt::Display for LoadError {
             }
             Self::ArchUnstated => {
                 write!(f, "GGUF metadata has no {ARCH_KEY}")
+            }
+            Self::VisionProjector(name) => {
+                write!(
+                    f,
+                    "{name:?} is a multimodal projector, not a model: load the text file of the pair"
+                )
             }
             Self::Malformed => {
                 f.write_str("GGUF metadata or a required tensor is missing or malformed")
@@ -14885,6 +14949,9 @@ impl<'a> Llama3Model<'a> {
     /// a tensor the architecture needs is missing or has the wrong shape.
     pub fn from_gguf(gguf: &'a GgufFile<'a>) -> Result<Self, LoadError> {
         let arch = ModelArch::from_gguf(gguf).ok_or_else(|| match gguf.meta_str(ARCH_KEY) {
+            Some(name) if PROJECTOR_ARCHS.contains(&name) => {
+                LoadError::VisionProjector(name.into())
+            }
             Some(name) => LoadError::UnknownArch(name.into()),
             None => LoadError::ArchUnstated,
         })?;
@@ -26230,6 +26297,64 @@ mod refuses_what_it_cannot_run {
         assert!(compared > 0, "compared nothing");
     }
 
+    /// The vision half of a multimodal pair is refused as a projector, not as an unknown name.
+    ///
+    /// The distinction is the point: `muse-glimmer-1.5` is a projector type in an upstream table,
+    /// and the text half of the same model is `muse-glimmer`, which this build reads. Reporting
+    /// the companion file as "an architecture this build does not describe" would send a caller
+    /// looking for support that is already there, under the other name.
+    #[test]
+    fn the_vision_half_of_a_pair_is_refused_as_a_projector() {
+        let bytes = gguf_bytes("muse-glimmer-1.5", &[], &[]);
+        let gguf = GgufFile::parse(&bytes).expect("parse");
+        assert_eq!(
+            Llama3Model::from_gguf(&gguf).err(),
+            Some(LoadError::VisionProjector("muse-glimmer-1.5".into())),
+            "the projector type is known, and known to be the wrong half"
+        );
+
+        // A name that is neither a model nor a listed projector stays generic: the list must not
+        // widen to anything that merely looks like a projector.
+        for name in [
+            "muse-glimmer-2.0",
+            "muse-spark",
+            "mmproj",
+            "muse-glimmer-1.5-x",
+        ] {
+            let bytes = gguf_bytes(name, &[], &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse");
+            assert_eq!(
+                Llama3Model::from_gguf(&gguf).err(),
+                Some(LoadError::UnknownArch(name.into())),
+                "{name} is not in the projector list"
+            );
+        }
+        assert_eq!(
+            PROJECTOR_ARCHS.len(),
+            1,
+            "every listed name needs its own case above"
+        );
+    }
+
+    /// The token a text-only build cannot turn into an embedding.
+    #[test]
+    fn only_this_architecture_has_a_token_it_cannot_embed() {
+        let muse = Llama3Config {
+            arch: ModelArch::MuseGlimmer,
+            ..Llama3Config::llama3_8b()
+        };
+        assert_eq!(
+            muse.unsupported_input_token(),
+            Some(MUSE_GLIMMER_IMAGE_TOKEN_ID),
+            "the image token stands for an embedding the vision half supplies"
+        );
+        assert_eq!(
+            Llama3Config::llama3_8b().unsupported_input_token(),
+            None,
+            "every token of this vocabulary stands for itself"
+        );
+    }
+
     /// A header with no tensor at all: the refusal comes from `general.architecture` alone, so a
     /// Kimi K3 or Hy3 file is `UnsupportedArch`, not `Malformed`.
     #[test]
@@ -26339,12 +26464,13 @@ mod refuses_what_it_cannot_run {
     /// names of such a file can match the llama naming exactly.
     #[test]
     fn an_unknown_architecture_is_refused_instead_of_read_as_llama() {
-        // `muse-glimmer-1.5` is the projector type of the multimodal file and `muse-spark` is a
-        // different architecture: both share a prefix with one this build does describe, so they
-        // also pin that the match is exact rather than a prefix.
+        // `muse-spark` is a different architecture that shares a prefix with one this build does
+        // describe, so it also pins that the match is exact rather than a prefix. The projector
+        // type `muse-glimmer-1.5` shares the prefix too, but it is refused as a projector now and
+        // has its own case in `the_vision_half_of_a_pair_is_refused_as_a_projector`.
         let names = [
-            "muse-glimmer-1.5",
             "muse-spark",
+            "muse-glimmer-2.0",
             "an-architecture-that-does-not-exist",
         ];
         let mut compared = 0;
