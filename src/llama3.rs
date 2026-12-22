@@ -7663,16 +7663,7 @@ fn softplus(x: f32) -> f32 {
     }
 }
 
-/// Sigmoid activation `sigmoid(x) = 1 / (1 + exp(-x))`. Used by Bonsai /
-/// Qwen 3.6 DeltaNet (Phase X.3.e.3.2 §Gap B extra) to constrain the raw
-/// beta projection to `(0, 1)` before it enters the delta-rule integration
-/// as the update-rate coefficient. Standard `silu(x) = x * sigmoid(x)`
-/// already lives above; this helper exposes the bare sigmoid so the
-/// beta path can multiply by 1, not `x`.
-#[inline]
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + crate::lawmath::exp(-x))
-}
+use crate::linalg::sigmoid;
 
 /// Causal depthwise conv1d single-token step for Qwen 3.5 DeltaNet.
 ///

@@ -77,6 +77,20 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + crate::lawmath::exp(-x))
 }
 
+/// Sigmoid activation `sigmoid(x) = 1 / (1 + exp(-x))`.
+///
+/// Public, and next to [`silu`], because two architectures multiply an attention output by it and
+/// one constrains a projection with it: those bits reach a KV cache, so the identifier of this
+/// build has to fold them. A copy of the expression kept private to a module would be pinned by
+/// nothing, and a golden that restated the expression would only agree with itself.
+///
+/// `silu(x) = x * sigmoid(x)`; this is the bare factor, for the paths that multiply by one rather
+/// than by `x`.
+#[must_use]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + crate::lawmath::exp(-x))
+}
+
 /// `GeLU` activation (approximate).
 #[must_use]
 pub fn gelu(x: f32) -> f32 {

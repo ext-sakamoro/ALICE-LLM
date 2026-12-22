@@ -126,3 +126,16 @@ fn a_stamp_of_the_identifier_before_the_function_identifiers_is_accepted() {
     let got = kv_check_semantics(previous, &crate::semantics::LLM_SEMANTICS_ID);
     assert!(matches!(got, Ok(KvCacheSemantics::VerifiedPrevious(p)) if p == previous));
 }
+
+#[cfg(test)]
+#[test]
+fn a_stamp_of_the_identifier_before_the_attention_gate_factor_was_folded_is_accepted() {
+    use crate::llama3::{kv_check_semantics, KvCacheSemantics};
+    let previous: [u8; 32] = [
+        0x5e, 0x09, 0x3a, 0x04, 0x94, 0xac, 0x6b, 0xc0, 0xc7, 0xd0, 0x7c, 0xee, 0x7d, 0xe7, 0x41,
+        0xff, 0x63, 0x24, 0x6e, 0x6c, 0x1b, 0x99, 0x25, 0x71, 0x0d, 0x52, 0x57, 0x66, 0x30, 0x79,
+        0xd1, 0xc6,
+    ];
+    let got = kv_check_semantics(previous, &crate::semantics::LLM_SEMANTICS_ID);
+    assert!(matches!(got, Ok(KvCacheSemantics::VerifiedPrevious(p)) if p == previous));
+}

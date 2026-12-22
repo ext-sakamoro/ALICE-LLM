@@ -15,7 +15,7 @@
 //! # Hex form
 //!
 //! ```text
-//! LLM_SEMANTICS_ID           5e093a0494ac6bc0c7d07cee7de741ff63246e6c1b9925710d5257663079d1c6
+//! LLM_SEMANTICS_ID           f42b0df0f18e485736b45ca10caaaa972c58d45d0f0edef7ef9f28477e51e883
 //! LLM_PLATFORM_SEMANTICS_ID  269ade8fc103bb500c378ba0b10b61f2da534968ffd4c987a818e577aa033fac
 //! ```
 //!
@@ -72,7 +72,7 @@ pub const LLM_SEMANTICS_PINS: &[(&str, [u8; 32])] = &[
     ),
     (
         "activations and norms",
-        hex32("c8d3214d779643678054c268879a0b28e31355560f476a5c4684ecc6cb7e6af5"),
+        hex32("18c3c7a3122621f699d259324e71057a021d0372a53169d50dcb3eb4a4036fce"),
     ),
     (
         "softmax and sampling",
@@ -176,7 +176,7 @@ const _: () = alice_det_math::assert_function_pins(DET_MATH_PINS);
 /// Content hash of the Law build's arithmetic: the fold of
 /// [`LLM_SEMANTICS_PINS`] and [`DET_MATH_PINS`]
 pub const LLM_SEMANTICS_ID: [u8; 32] =
-    hex32("5e093a0494ac6bc0c7d07cee7de741ff63246e6c1b9925710d5257663079d1c6");
+    hex32("f42b0df0f18e485736b45ca10caaaa972c58d45d0f0edef7ef9f28477e51e883");
 
 /// The identifier the `platform-math` build reports: SHA-256 of the sentence
 /// "alice-llm platform-math build: the platform libm computes the
@@ -196,10 +196,16 @@ pub const RUNNING_SEMANTICS_ID: [u8; 32] = if cfg!(feature = "platform-math") {
 ///
 /// Their builds compute what a cache holds to the same bits. `c1eee96c` differs only in the fold,
 /// which then gained the "sampling choices" scenario; the choice of a token is not in a cache.
-/// `cd0f624f` differs only in the fold too: it took alice-det-math's whole identifier.
+/// `cd0f624f` differs only in the fold too: it took alice-det-math's whole identifier. `5e093a04`
+/// differs only in the fold as well: the "activations and norms" scenario gained `sigmoid`, which
+/// two architectures multiply an attention output by. No recorded bit moved — `sigmoid` computed
+/// the same before this entry existed — so a cache written by that build holds what this one
+/// would write. What the entry changes is that the identifier now stops the compile if that
+/// factor's bits move, which it did not before.
 pub const LLM_PREVIOUS_SEMANTICS_IDS: &[[u8; 32]] = &[
     hex32("c1eee96c2de49cfd114ac48ab8fef3d8e7bd72522b8d1160ef426fdcb904eadf"),
     hex32("cd0f624fc7210862703502a5ead1b6baafe65af5f9240ab63ab2e954bb7875dc"),
+    hex32("5e093a0494ac6bc0c7d07cee7de741ff63246e6c1b9925710d5257663079d1c6"),
 ];
 
 /// Byte equality usable in a const context

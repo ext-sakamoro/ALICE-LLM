@@ -15,7 +15,7 @@
 use alice_llm::batch_inference::{ModelConfig, TransformerModel};
 use alice_llm::kv_cache::KvCache;
 use alice_llm::lawmath;
-use alice_llm::linalg::{gelu, layer_norm, rms_norm, silu};
+use alice_llm::linalg::{gelu, layer_norm, rms_norm, sigmoid, silu};
 use alice_llm::llama3::{kimi_delta_lower_bounded_decay, kimi_delta_output_gate};
 use alice_llm::quantization::{QuantizedInt4, QuantizedInt8};
 use alice_llm::rope::apply_rope;
@@ -98,6 +98,9 @@ fn activations_and_norms_are_the_recorded_bits() {
     let mut out = Vec::new();
     bits(&mut out, g.iter().map(|&x| silu(x)));
     bits(&mut out, g.iter().map(|&x| gelu(x)));
+    // The factor two architectures multiply an attention output by. Those bits reach a KV cache,
+    // so the identifier of this build has to fold them; before this line the identifier did not.
+    bits(&mut out, g.iter().map(|&x| sigmoid(x)));
     for chunk in g.chunks(64) {
         bits(&mut out, rms_norm(chunk, 1e-6));
         bits(&mut out, layer_norm(chunk, 1e-5));
@@ -105,7 +108,7 @@ fn activations_and_norms_are_the_recorded_bits() {
     assert_golden(
         "activations and norms",
         &out,
-        "c8d3214d779643678054c268879a0b28e31355560f476a5c4684ecc6cb7e6af5",
+        "18c3c7a3122621f699d259324e71057a021d0372a53169d50dcb3eb4a4036fce",
     );
 }
 

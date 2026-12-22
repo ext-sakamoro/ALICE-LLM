@@ -371,7 +371,7 @@ fn the_identifiers_are_the_folds_of_their_tables() {
 fn the_identifiers_are_the_recorded_values() {
     assert_eq!(
         hex(&LLM_SEMANTICS_ID),
-        "5e093a0494ac6bc0c7d07cee7de741ff63246e6c1b9925710d5257663079d1c6"
+        "f42b0df0f18e485736b45ca10caaaa972c58d45d0f0edef7ef9f28477e51e883"
     );
 }
 

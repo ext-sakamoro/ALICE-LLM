@@ -11,7 +11,13 @@ RUNNING_SEMANTICS_ID = "a cfg alias: LLM_SEMANTICS_ID, or LLM_PLATFORM_SEMANTICS
 [[id]]
 path = "alice_llm::semantics::LLM_SEMANTICS_ID"
 previous = "alice_llm::semantics::LLM_PREVIOUS_SEMANTICS_IDS"
-previous-tests = ["src/lib.rs::a_stamp_of_the_previous_identifier_is_accepted"]
+# The test that depends on the value this move adds to the previous list. The check takes that one
+# value out and requires every test named here to fail, so naming the tests of the earlier entries
+# as well makes the check fail: they pass without it, correctly, because they stamp their own
+# value. Each move names its own test and replaces the line.
+previous-tests = [
+    "src/lib.rs::a_stamp_of_the_identifier_before_the_attention_gate_factor_was_folded_is_accepted",
+]
 
 [[id]]
 # persisted: a platform-math build stamps it into the KV cache files (as RUNNING_SEMANTICS_ID,
