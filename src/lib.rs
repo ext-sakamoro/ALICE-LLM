@@ -72,6 +72,7 @@ pub mod lawmath;
 pub mod linalg;
 pub mod llama3;
 pub mod matrix;
+pub mod muse_glimmer_vision;
 pub mod prelude;
 pub mod quantization;
 pub mod rope;
